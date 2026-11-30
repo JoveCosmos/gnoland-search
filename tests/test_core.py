@@ -177,6 +177,36 @@ class Scripts(unittest.TestCase):
                     self.assertTrue(os.path.exists(os.path.join(server.WEB, server.STATIC[src][0])), src)
 
 
+class Turns(unittest.TestCase):
+    def test_busy_server_says_so(self):
+        # every turn taken (2026-11-30): an index request waits WAIT seconds, then gets 503 with Retry-After,
+        # and answers again once a turn is free, so a crowd queues instead of holding memory all at once
+        import threading
+        import urllib.error
+        import urllib.request
+        from http.server import ThreadingHTTPServer
+        from gnosearch import server
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{srv.server_address[1]}/api/stats"
+        try:
+            with stub(server, WAIT=0.2):
+                for _ in range(server.WORKERS):
+                    server._turns.acquire()
+                try:
+                    with self.assertRaises(urllib.error.HTTPError) as e:
+                        urllib.request.urlopen(url, timeout=5)
+                    self.assertEqual((e.exception.code, e.exception.headers["Retry-After"]), (503, "2"))
+                finally:
+                    for _ in range(server.WORKERS):
+                        server._turns.release()
+                with urllib.request.urlopen(url, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
 class Accounts(unittest.TestCase):
     def test_address_shape(self):
         self.assertTrue(store.ADDR.match("g1qqqqr2u6rfydqjkm56a7s54397vfp4kmvnuwev"))

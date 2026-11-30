@@ -26,7 +26,7 @@ export GNOSEARCH_NODE=http://127.0.0.1:26657      # a gno.land node
 export INDEXER_RO_URL=postgres://...              # read-only indexer login
 python3 -m gnosearch.crawl full                   # build the index (daily)
 python3 -m gnosearch.crawl follow &               # keep it fresh within seconds
-python3 -m gnosearch.server                       # http://127.0.0.1:8960
+MALLOC_ARENA_MAX=2 python3 -m gnosearch.server    # http://127.0.0.1:8960 (why 2: AGENTS.md, Traps)
 ```
 
 For a testnet index next to it, run a second crawler pair with its own `GNOSEARCH_DB`,

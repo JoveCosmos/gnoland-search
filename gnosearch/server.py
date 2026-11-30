@@ -52,6 +52,12 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' 
 LIMITS = {"/mcp": (4, 20), "/api/search": (8, 30), "/api/page": (1, 6), "/api/stats": (1, 5), "/api/importers": (2, 10)}
 KINDS = {"realm", "pkg", "code", "user", "token", "tx"}
 LIVE_PER_SEC = 2  # live renders from the node for everyone together; above it, pages come from the index
+# At most WORKERS requests read the index at once; the rest wait their turn, up to WAIT seconds (2026-11-30).
+# Each request has its own thread and connections and needs about 28 MB at its peak, which the allocator keeps
+# afterwards: 16 at once held 470 MB for good and answered fewer searches a second than one at a time.
+WORKERS, WAIT = 4, 10
+INDEXED = {"/api/search", "/api/page", "/api/importers", "/api/stats"}
+_turns = threading.BoundedSemaphore(WORKERS)
 
 
 class Bucket:
@@ -140,6 +146,9 @@ class Handler(BaseHTTPRequestHandler):
         net = q.get("net", "main")
         if u.path.startswith("/api/") and net not in store.nets():
             return self.send(400, {"error": "unknown network"})
+        turn = u.path in INDEXED
+        if turn and not _turns.acquire(timeout=WAIT):
+            return self.send(503, {"error": "busy, try again"}, extra=[("Retry-After", "2")])
         try:
             if u.path == "/api/search":
                 try:
@@ -228,6 +237,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, {"error": "not found"})
         except Exception as e:
             return self.send(500, {"error": type(e).__name__})
+        finally:
+            if turn:
+                _turns.release()
 
 
 def main():

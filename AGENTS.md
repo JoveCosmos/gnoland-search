@@ -169,6 +169,12 @@ rebuildable from the indexer plus a node (`crawl full`).
 
 ## Traps
 
+- 2026-11-30: every request gets its own thread (`ThreadingHTTPServer`) with its own SQLite connections and
+  needs about 28 MB at its peak, and glibc keeps what each thread's arena freed, so memory only grew: five
+  days of light traffic left the server holding 446 MB, and 16 requests at once held 470 MB for good while
+  answering fewer searches a second than one at a time. Now at most `WORKERS` (4) requests read the index
+  at once and the rest wait their turn, up to `WAIT` seconds, then get 503 with Retry-After. Run the server
+  with `MALLOC_ARENA_MAX=2` so freed memory is reused instead of kept per thread.
 - 2026-11-25: `vm/qpaths` answers at most 1,000 paths unless the query path asks (`vm/qpaths?limit=N`, at
   most 10,000, no paging). The crawl took the first 1,000 as the whole chain and would have dropped every
   testnet realm past them; the testnet had 929.
