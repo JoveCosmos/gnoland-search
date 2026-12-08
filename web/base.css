@@ -1,4 +1,4 @@
-/* Shared by every page (index.html, api.html): the colour tokens, the type scale and the base. */
+/* Shared by every page (index.html, api.html, auth.html): the colour tokens, the type scale and the base. */
 /* One token set; light first, dark redefines only the tokens. The search page's canvas reads the
    --bg* and --pt/--ln tokens too. */
 :root {
@@ -8,6 +8,7 @@
   --line: rgba(70, 80, 180, .22); --accent: #3b46d6; --path: #0b7a8c;
   --mark: rgba(59, 70, 214, .14); --pt: rgba(59, 70, 214, .45); --ln: 59, 70, 214;
   --glow: rgba(59, 70, 214, .14); --shade: rgba(30, 35, 80, .14);
+  --danger: #c8304e; --violet: #8e3fd6; --amber: #a86a0c;  /* Auth: revoking, token approvals, NFT operators */
   --mono: "JetBrains Mono", ui-monospace, monospace;
   --ease: cubic-bezier(.2, .8, .2, 1);
   /* type scale */
@@ -24,6 +25,7 @@
     --line: rgba(140, 160, 255, .26); --accent: #5ef0ff; --path: #5ef0ff;
     --mark: rgba(94, 240, 255, .2); --pt: rgba(170, 230, 255, .75); --ln: 94, 240, 255;
     --glow: rgba(94, 240, 255, .16); --shade: rgba(0, 0, 0, .5);
+    --danger: #ff5d7a; --violet: #b69bff; --amber: #ffc861;
     color-scheme: dark;
   }
 }
@@ -34,6 +36,7 @@
   --line: rgba(140, 160, 255, .26); --accent: #5ef0ff; --path: #5ef0ff;
   --mark: rgba(94, 240, 255, .2); --pt: rgba(170, 230, 255, .75); --ln: 94, 240, 255;
   --glow: rgba(94, 240, 255, .16); --shade: rgba(0, 0, 0, .5);
+  --danger: #ff5d7a; --violet: #b69bff; --amber: #ffc861;
   color-scheme: dark;
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }

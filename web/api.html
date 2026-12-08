@@ -118,8 +118,11 @@
     <h3>Who uses it</h3>
     <p><code>/api/importers?u=gno.land/p/...</code>: the packages and realms that import it, most used first.</p>
 
+    <h3>What can act for an address</h3>
+    <p><code>/api/auth?addr=g1...</code>: the session keys the address has given (<code>sessions</code>: the key, what it may call, its spending limit and end) and its token approvals that still hold (<code>approvals</code>: token, spender, amount), each read live from the chain. About one look every five seconds per user. The <a href="/tools/auth">Auth</a> page shows it and takes any of them back with your wallet.</p>
+
     <h3>Agents</h3>
-    <p><code>POST /mcp</code> speaks MCP over HTTP, one request and one answer, with the tools <code>search</code>, <code>find_package</code>, <code>read_page</code>, <code>who_imports</code> and <code>stats</code>. To run the tools on your own machine instead, see the <a href="https://github.com/JoveCosmos/gnoland-search/tree/main/mcp" rel="noopener noreferrer">mcp folder</a> of the source.</p>
+    <p><code>POST /mcp</code> speaks MCP over HTTP, one request and one answer, with the tools <code>search</code>, <code>find_package</code>, <code>read_page</code>, <code>who_imports</code>, <code>stats</code> and <code>wallet_access</code> (what can still act for a wallet: its session keys, an AI agent's among them, and the approvals that hold, so an agent can see what it left open; only the owner revokes, on the Tools &gt; Auth page). To run the tools on your own machine instead, see the <a href="https://github.com/JoveCosmos/gnoland-search/tree/main/mcp" rel="noopener noreferrer">mcp folder</a> of the source.</p>
   </details>
 
   <p class="ad-foot"><a href="/">Search</a>, <a href="https://github.com/JoveCosmos/gnoland-search" rel="noopener noreferrer">Source code</a></p>

@@ -108,6 +108,8 @@ async function search() {
   try {
     const r = await fetch(`/api/search?q=${encodeURIComponent(term)}&net=${net}`, { signal: ctl.signal });
     if (r.status === 429) { count.textContent = "Slow down a little, then try again"; return; }
+    // a busy (503) or failed answer has no results: keep the cards shown, or items would be lost under them
+    if (!r.ok) { count.textContent = r.status === 503 ? "Busy, try again in a moment" : "Search is offline, try again soon"; return; }
     const d = await r.json();
     height = d.height || height;
     showNet();
@@ -177,6 +179,7 @@ async function loadMore() {
     const r = await fetch(`/api/search?q=${encodeURIComponent(term)}&net=${net}&offset=${items.length}`);
     if (term !== searched) return;
     if (r.status === 429) { b.disabled = false; b.textContent = "Slow down a little, then tap again"; return; }
+    if (!r.ok) { b.disabled = false; b.textContent = "Could not load more, tap again"; return; }
     const d = await r.json(), from = items.length;
     items = items.concat(d.results); more = !!d.more;
     b.parentElement.replaceWith(...d.results.map((it, i) => card(it, from + i)), ...(more ? [moreRow()] : []));
@@ -225,6 +228,8 @@ async function load(url) {
     const r = await fetch(`/api/page?u=${encodeURIComponent(url)}&net=${net}${extra}`);
     if (current !== url) return;
     if (r.status === 429) { $("state").textContent = "Slow down a little, then open it again"; return; }
+    // a missing page (404) or a busy server (503) is not "a realm without a page of its own"
+    if (!r.ok) { $("state").textContent = r.status === 404 ? "No page at this address" : r.status === 503 ? "Busy, open it again in a moment" : "Could not load this page"; return; }
     const d = await r.json();
     if (current !== url) return;
     const md = (d.md || "").replace(/<\/?gno-columns[^>]*>|<gno-columns-sep\s*\/?>/g, "\n");
@@ -270,8 +275,29 @@ addEventListener("keydown", e => {
   else if (e.key === "Escape" && body.classList.contains("open")) history.back();
 });
 q.addEventListener("focus", () => { if (body.classList.contains("reading")) go({ v: "open" }); });
+
+// ---------- tools: a menu of links at the top right ----------
+const tools = $("tools"), toolsBtn = $("tools-btn");
+// Its tool needs Adena, a browser extension. Phones and tablets take none, so the menu stays away there unless Adena
+// is there after all; a touch laptop is a computer and keeps it. The extension adds window.adena as the page loads.
+const phoneOrTablet = () => !!navigator.userAgentData?.mobile || /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent)
+  || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+(async () => {
+  for (let i = 0; i < 20 && !window.adena && phoneOrTablet(); i++) await new Promise(r => setTimeout(r, 100));
+  tools.classList.add(window.adena || !phoneOrTablet() ? "ok" : "off");
+})();
+function toolsOpen(on) { tools.classList.toggle("on", on); toolsBtn.setAttribute("aria-expanded", on); }
+toolsBtn.onclick = e => {
+  e.stopPropagation(); toolsOpen(!tools.classList.contains("on"));
+  if (tools.classList.contains("on") && e.detail === 0) tools.querySelector(".tl-item").focus();  // from the keyboard: into the menu
+};
+addEventListener("click", e => { if (!tools.contains(e.target)) toolsOpen(false); });
+tools.addEventListener("keydown", e => { if (e.key === "Escape" && tools.classList.contains("on")) { e.stopPropagation(); toolsOpen(false); toolsBtn.focus(); } });
+tools.addEventListener("focusout", e => { if (!tools.contains(e.relatedTarget)) toolsOpen(false); });
+
 function stats() {
-  fetch(`/api/stats?net=${net}`).then(r => r.json()).then(s => {
+  // a busy or rate-limited answer is no list of networks: read as one, it put a testnet visitor back on mainnet
+  fetch(`/api/stats?net=${net}`).then(r => r.ok ? r.json() : Promise.reject(r.status)).then(s => {
     nets = s.nets || ["main"];
     if (!nets.includes(net)) { net = "main"; return stats(); }
     height = s.height;
@@ -283,5 +309,13 @@ function stats() {
     $("hint-net").hidden = nets.length < 2;
     showNet();
   }).catch(() => {});
+}
+// A link may carry a search, /?q=...&net=test (the Auth page links each revoke this way): run it once, leave the
+// address clean so a reload starts at the start, and keep the network choice for this visit only.
+{
+  const p = new URLSearchParams(location.search), term = (p.get("q") || "").trim().slice(0, 200);
+  if (Object.hasOwn(NETS, p.get("net") || "")) net = p.get("net");  // own keys only: "constructor" is in every object
+  if (location.search) history.replaceState(null, "", location.pathname);
+  if (term) { open(); q.value = term; search(); }
 }
 stats();

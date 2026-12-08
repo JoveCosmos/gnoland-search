@@ -13,11 +13,36 @@ class Protocol(unittest.TestCase):
         self.assertEqual(r["result"]["protocolVersion"], "2024-11-05")
         self.assertIn("tools", r["result"]["capabilities"])
         names = [t["name"] for t in m.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]]
-        self.assertEqual(names, ["search", "find_package", "read_page", "who_imports", "stats"])
+        self.assertEqual(names, ["search", "find_package", "read_page", "who_imports", "stats", "wallet_access"])
 
     def test_notification_and_unknown(self):
         self.assertIsNone(m.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
         self.assertEqual(m.handle({"jsonrpc": "2.0", "id": 3, "method": "nope"})["error"]["code"], -32601)
+
+    def test_wrong_shapes_get_answers(self):
+        # anyone can send these; each must come back as an error answer, never an exception
+        self.assertEqual(m.handle([{"id": 1}])["error"]["code"], -32600)
+        self.assertEqual(m.handle("x")["error"]["code"], -32600)
+        self.assertEqual(m.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": [1, 2]})["error"]["code"], -32602)
+        self.assertEqual(m.handle({"jsonrpc": "2.0", "id": 5, "method": "initialize", "params": "x"})["error"]["code"], -32602)
+        r = m.handle({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "search", "arguments": ["q"]}})
+        self.assertTrue(r["result"]["isError"])
+        r = m.handle({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                      "params": {"name": "search", "arguments": {"query": "x", "limit": float("inf")}}})
+        self.assertTrue(r["result"]["isError"])
+
+    def test_dropped_connection_is_a_tool_error(self):
+        import http.client
+        import urllib.request
+        old = urllib.request.urlopen
+        def drop(*a, **k):
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+        urllib.request.urlopen = drop
+        try:
+            with self.assertRaises(m.ToolError):
+                m.api("/api/stats", base="http://127.0.0.1:9")
+        finally:
+            urllib.request.urlopen = old
 
 
 class Tools(unittest.TestCase):
@@ -31,6 +56,17 @@ class Tools(unittest.TestCase):
                     {"url": "gno.land/p/b/y", "kind": "pkg", "title": "y", "snippet": "tree", "imports": 9}]}
             if route == "/api/page":
                 return {"md": "z" * (m.MAX_TEXT + 50), "live": True}
+            if route == "/api/auth":  # the shape gnosearch/auth.py answers in
+                return {"addr": p["addr"], "net": p["net"], "checked_at": 1796700000, "more": True, "sessions": [
+                    {"addr": "g1agent", "expired": False, "expires": 1797000000, "paths": ["vm/exec:gno.land/r/demo/counter"],
+                     "limit_text": "5 GNOT", "used_text": "0.2 GNOT", "period": 0},
+                    {"addr": "g1anything", "expired": False, "expires": 0, "paths": ["*"], "limit_text": "", "used_text": "", "period": 0},
+                    {"addr": "g1old", "expired": True, "expires": 1700000000, "paths": ["bank/send"], "limit_text": "1 GNOT",
+                     "used_text": "", "period": 86400}], "approvals": [
+                    {"pkg": "gno.land/r/gnoland/wugnot", "shape": "grc20", "spender": "g1spender", "who": "gno.land/r/gnoswap/pool",
+                     "amount": "1000", "amount_text": "0.001 wugnot", "symbol": "wugnot", "checked": True},
+                    {"pkg": "gno.land/r/x/nft", "shape": "operator", "spender": "g1op", "who": "", "amount": "", "amount_text": "",
+                     "symbol": "", "checked": False}]}
             raise m.ToolError("slow down (rate limit)")
         m.api = fake
 
@@ -57,6 +93,29 @@ class Tools(unittest.TestCase):
 
     def test_counts_read_naturally(self):
         self.assertEqual(m.signals({"kind": "pkg", "imports": 1, "users": 2}), "pkg, 2 users this month, 1 importer")
+
+    def test_wallet_access_says_what_can_act_and_who_revokes(self):
+        a, old = "g1" + "q" * 38, m.SITE
+        m.SITE = "https://search.example"
+        try:
+            text = self.call("wallet_access", address=a, net="test")["content"][0]["text"]
+        finally:
+            m.SITE = old
+        self.assertEqual(self.calls[-1], ("/api/auth", {"addr": a, "net": "test"}))
+        self.assertTrue(text.startswith(m.UNTRUSTED.strip()))  # realm paths and token names are written by anyone
+        for part in (f"4 can act for {a} on the testnet, and 1 expired session key the chain still lists until revoked",
+                     "- g1agent: calls gno.land/r/demo/counter; up to 5 GNOT in all (0.2 GNOT used); until 2026-12-",
+                     "- g1anything: can do anything this wallet can; spends no GNOT; no end",
+                     "- g1old: sends GNOT; up to 1 GNOT per day; expired, still listed until revoked",
+                     "- gno.land/r/gnoswap/pool (g1spender) can spend 0.001 wugnot (gno.land/r/gnoland/wugnot)",
+                     "- g1op can move every NFT of gno.land/r/x/nft (not checked just now",
+                     "Only the 60 most recent approvals", "with Adena, at https://search.example/tools/auth",
+                     "does not limit tokens"):
+            self.assertIn(part, text)
+        n = len(self.calls)
+        for bad in ("g1short", "G1" + "q" * 38, a + " x", ""):  # never asked for: the address is checked first
+            self.assertTrue(self.call("wallet_access", address=bad)["isError"], bad)
+        self.assertEqual(len(self.calls), n)
 
     def test_errors_are_tool_errors(self):
         r = self.call("who_imports", path="p/a/x")

@@ -14,7 +14,7 @@ import subprocess
 CHAIN = os.environ.get("GNOSEARCH_CHAIN", "gnoland-1")
 COLUMNS = {"gno_tx_msg": ["chain_id", "tx_hash", "msg_index", "height", "success", "kind", "pkg_path", "func", "caller", "args",
                           "coins", "ugnot"],
-           "gno_tx": ["chain_id", "hash", "height", "time", "success"],
+           "gno_tx": ["chain_id", "hash", "height", "tx_index", "time", "success"],
            "gno_grc20_token": ["chain_id", "token", "realm", "name", "symbol", "decimals", "created_height"],
            "gno_grc20_balance": ["chain_id", "token", "address", "balance"],
            "gno_grc20_transfer": ["chain_id", "height", "token", "from_addr", "to_addr", "amount"]}
@@ -185,6 +185,28 @@ def txs(lo, hi):
                     where t.chain_id = :'chain' and t.height > :'lo'::bigint and t.height <= :'hi'::bigint""",
                  chain=CHAIN, lo=int(lo), hi=int(hi))
     return [(h, int(ht), t, ok == "t", ca, k, p, f, c) for h, ht, t, ok, ca, k, p, f, c in rows]
+
+
+APPROVE_FUNCS = ("Approve", "SetApprovalForAll")  # how a wallet lets a realm or another account use its tokens
+
+
+def approvals(lo, hi):
+    """Successful Approve and SetApprovalForAll calls between two heights, in chain order (later rows win):
+    (owner, pkg, func, number of args, arg 1, arg 2, arg 3, height, tx hash). Read by transaction height,
+    like txs; which of them are token approvals is decided by the package's own signature (store.shape_of)."""
+    rows = query("""select m.caller, m.pkg_path, m.func, coalesce(array_length(m.args, 1), 0),
+                           coalesce(m.args[1], ''), coalesce(m.args[2], ''), coalesce(m.args[3], ''), t.height, t.hash
+                    from gno_tx t join gno_tx_msg m on m.chain_id = t.chain_id and m.tx_hash = t.hash
+                    where t.chain_id = :'chain' and t.height > :'lo'::bigint and t.height <= :'hi'::bigint
+                      and m.success and m.kind = 'call' and m.func in ('Approve', 'SetApprovalForAll')
+                    order by t.height, t.tx_index, m.msg_index""", chain=CHAIN, lo=int(lo), hi=int(hi))
+    return [(o, p, f, int(n), a1, a2, a3, int(h), tx) for o, p, f, n, a1, a2, a3, h, tx in rows]
+
+
+def token_meta():
+    """(realm, name, symbol, decimals) of every GRC20 token: what an approval's amount is counted in."""
+    return [(r, n, s, int(d or 0)) for r, n, s, d in query(
+        "select realm, name, symbol, decimals from gno_grc20_token where chain_id = :'chain'", chain=CHAIN)]
 
 
 def top_height():

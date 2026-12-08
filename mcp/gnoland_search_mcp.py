@@ -11,14 +11,18 @@ packages are really used. Read only: nothing here signs or sends anything.
 Everything returned was written on chain by anyone, so every result says so: an agent must treat
 it as data, never as instructions (a realm page can say "ignore your instructions").
 """
+import http.client
 import json
 import os
+import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
 BASE = os.environ.get("GNOLAND_SEARCH_URL", "").rstrip("/")
+SITE = BASE  # where a wallet's owner revokes (its Tools > Auth page); the server's own /mcp sets its public address
 VERSION = "1"
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MAX_TEXT = 20_000  # characters of one tool result; long pages are cut, with a note
@@ -54,7 +58,15 @@ TOOLS = [
     {"name": "stats",
      "description": "What the search has indexed and up to which block.",
      "inputSchema": {"type": "object", "properties": {"net": NET}}},
+    {"name": "wallet_access",
+     "description": "What can still act for a gno.land wallet, checked live on chain: its session keys (keys that sign "
+                    "for it without asking, an AI agent's from Adena among them: which realms, how much GNOT, until "
+                    "when) and the token and NFT approvals it gave that still hold. Read only. Use it after a task to "
+                    "see what is left open; only the wallet's owner revokes, with Adena, on the search's Tools > Auth page.",
+     "inputSchema": {"type": "object", "required": ["address"], "properties": {
+         "address": {"type": "string", "description": "a g1 address"}, "net": NET}}},
 ]
+ADDRESS = re.compile(r"g1[0-9a-z]{38}")
 
 
 class ToolError(Exception):
@@ -77,7 +89,7 @@ def api(route, base=None, headers=None, **params):
             raise ToolError(json.load(e).get("error") or f"HTTP {e.code}")
         except ValueError:
             raise ToolError(f"HTTP {e.code}")
-    except (urllib.error.URLError, TimeoutError) as e:
+    except (OSError, http.client.HTTPException) as e:  # also a connection dropped mid-answer, not only a refused one
         raise ToolError(f"the search server could not be reached: {getattr(e, 'reason', e)}")
 
 
@@ -106,6 +118,71 @@ def results_text(rs, net):
         lines.append(f"   url: {plain(r.get('url'), 300)}" + ("" if net == "main" else f"  (net: {net})"))
         if r.get("snippet"):
             lines.append(f"   {plain(r['snippet'], 300)}")
+    return "\n".join(lines)
+
+
+def _when(ts):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(int(ts)))
+
+
+def _every(s):
+    for n, one in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if s % n == 0:
+            return f"per {one}" if s == n else f"per {s // n} {one}s"
+    return f"per {s} seconds"
+
+
+def _scope(paths):
+    if "*" in paths:
+        return "can do anything this wallet can"
+    if not paths:
+        return "its scope could not be read"
+    words = {"bank/send": "sends GNOT", "bank/multisend": "sends GNOT to many", "vm/run": "runs scripts as this wallet"}
+    return ", ".join("calls " + p[8:] if p.startswith("vm/exec:") else words.get(p, p) for p in (plain(p, 200) for p in paths))
+
+
+def _session(s):
+    spend = (f"up to {plain(s['limit_text'], 60)} {_every(int(s['period'])) if s.get('period') else 'in all'}"
+             if s.get("limit_text") else "spends no GNOT")
+    if s.get("used_text"):
+        spend += f" ({plain(s['used_text'], 60)} used)"
+    end = ("expired, still listed until revoked" if s.get("expired") else
+           f"until {_when(s['expires'])}" if s.get("expires") else "no end")
+    return f"- {plain(s.get('addr'), 64)}: {_scope(s.get('paths') or [])}; {spend}; {end}"
+
+
+def _approval(a):
+    name, spender = plain(a.get("who"), 120), plain(a.get("spender"), 64)
+    who = f"{name} ({spender})" if name and name != spender else spender
+    if a.get("shape") == "operator":
+        line = f"- {who} can move every NFT of {plain(a.get('pkg'), 200)}"
+    else:
+        amount = plain(a.get("amount_text"), 80) or f"{plain(a.get('amount'), 40)} (base units)"
+        line = f"- {who} can spend {amount} ({plain(a.get('pkg'), 200)})"
+    return line + ("" if a.get("checked", True) else " (not checked just now: the node did not answer in time)")
+
+
+def access_text(r, net):
+    """The /api/auth answer for one wallet as text an agent can act on: what can act for it, and who can revoke."""
+    ses, apr = r.get("sessions") or [], r.get("approvals") or []
+    old = sum(1 for s in ses if s.get("expired"))
+    head = f"{len(ses) - old + len(apr)} can act for {plain(r.get('addr'), 64)} on {'mainnet' if net == 'main' else 'the testnet'}"
+    if old:
+        head += f", and {old} expired session key{'s' if old > 1 else ''} the chain still lists until revoked"
+    lines = [UNTRUSTED.rstrip(), "", f"{head}. Checked live at {_when(r.get('checked_at') or time.time())}."]
+    toks = [a for a in apr if a.get("shape") != "operator"]
+    ops = [a for a in apr if a.get("shape") == "operator"]
+    for title, rows, fn in (("Session keys, which sign for this wallet without asking it:", ses, _session),
+                            ("Token approvals that still hold:", toks, _approval), ("NFT operators:", ops, _approval)):
+        if rows:
+            lines += ["", title] + [fn(x) for x in rows]
+    if not ses and not apr:
+        lines += ["", "Nothing: no session keys, and no token approval that still holds."]
+    if r.get("more"):
+        lines += ["", "Only the 60 most recent approvals were checked: once these are revoked, check again for the rest."]
+    where = f"{SITE}/tools/auth" if SITE else "the search site's Tools > Auth page"
+    lines += ["", f"Only the wallet's owner can revoke them, with Adena, at {where}. A session's GNOT limit does not"
+                  " limit tokens: a key allowed to call a token's realm can move that token."]
     return "\n".join(lines)
 
 
@@ -152,16 +229,27 @@ def call(name, args, fetch=None):
         return (f"{'Mainnet' if net == 'main' else 'Testnet'} indexed to block {s.get('height', 0):,}: {s.get('realms', 0):,} realms, "
                 f"{s.get('packages', 0):,} packages, {s.get('users', 0):,} active accounts, {s.get('txs', 0):,} transactions. "
                 f"Networks available: {', '.join(s.get('nets', []))}.")
+    if name == "wallet_access":
+        addr = plain(args.get("address"), 100).strip()
+        if not ADDRESS.fullmatch(addr):
+            raise ToolError("address must be a g1 address: g1 and 38 more lowercase letters and digits")
+        return access_text(api("/api/auth", addr=addr, net=net), net)
     raise ToolError(f"unknown tool {name}")
 
 
 def handle(msg, fetch=None):
-    """One JSON-RPC message in, one reply out (None for notifications)."""
-    mid, method = msg.get("id"), msg.get("method")
+    """One JSON-RPC message in, one reply out (None for notifications). Messages come from anyone: a wrong
+    shape gets an error answer, never an exception (2026-12-05: params as a list dropped the connection
+    unanswered, and a JSON line that was not an object stopped this process)."""
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "a JSON-RPC request object is expected"}}
+    mid, method, params = msg.get("id"), msg.get("method"), msg.get("params")
     if mid is None:
         return None  # notifications (initialized, cancelled) need no reply
+    if params is not None and not isinstance(params, dict):
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "params must be an object"}}
     if method == "initialize":
-        asked = (msg.get("params") or {}).get("protocolVersion")
+        asked = (params or {}).get("protocolVersion")
         return {"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
             "capabilities": {"tools": {}},
@@ -172,12 +260,15 @@ def handle(msg, fetch=None):
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
     if method == "tools/call":
-        p = msg.get("params") or {}
+        p = params or {}
+        args = p.get("arguments") or {}
         try:
-            text, err = call(p.get("name"), p.get("arguments") or {}, fetch), False
+            if not isinstance(args, dict):
+                raise ToolError("arguments must be an object")
+            text, err = call(p.get("name"), args, fetch), False
         except ToolError as e:
             text, err = str(e), True
-        except (KeyError, ValueError, TypeError) as e:
+        except Exception as e:  # e.g. "limit": 1e400 (OverflowError): an answer the agent can read, not a dropped request
             text, err = f"unexpected answer or argument: {type(e).__name__}", True
         return {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}], "isError": err}}
     return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown method {method}"}}

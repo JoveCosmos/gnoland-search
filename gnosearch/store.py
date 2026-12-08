@@ -9,6 +9,7 @@ An entry has a kind: realm (a rendered page), pkg (a package: readme and source)
 source), user (an account). A new kind must be added here (KIND_WEIGHT), in the extractor
 (crawl.py), in page() if it is not rendered live, and in the result card (app.js meta()).
 """
+import collections
 import math
 import os
 import re
@@ -22,7 +23,9 @@ WORDS_MAX, WORD_MAX, PREFIX_MIN = 8, 40, 2   # query cost limits; prefix='2 3' b
 PER_REALM, PER_NS = 3, 5                     # results one entry, and one namespace, may hold
 MAX_RESULTS = 100                            # how deep "More results" may page (offset + n)
 KIND_WEIGHT = {"realm": 1.0, "pkg": 1.0, "code": 0.6, "user": 0.9, "token": 1.0}
-ADDR = re.compile(r"^g1[02-9ac-hj-np-z]{38}$")  # a gno.land address (bech32 characters)
+# a gno.land address (bech32 characters). \Z, not $: $ also matches before a last newline, which let chain input
+# ending in one into the approvals table and so into the Auth check's expressions (2026-12-07)
+ADDR = re.compile(r"^g1[02-9ac-hj-np-z]{38}\Z")
 HASH = re.compile(r"^[0-9A-Fa-f]{8,64}$")    # a transaction hash, or the start of one
 # a package path typed as such: with or without https:// and gno.land, a leading or trailing slash,
 # a :sub-page or $source; path segments as the node allows them
@@ -40,21 +43,43 @@ create virtual table if not exists fts using fts5(
   url unindexed, title, path, body,
   tokenize='unicode61 remove_diacritics 2', prefix='2 3');
 create table if not exists realms(   -- one row per entry (realm, package or user) with its signals
-  realm text primary key, inbound integer default 0, calls integer default 0, crawled_at integer,
+  realm text primary key, inbound integer default 0, calls integer default 0,
+  crawled_at integer,       -- when its pages were last rendered and saved, changed or not (a realm's)
   users integer default 0, imports integer default 0, last_height integer default 0, code_done integer default 0,
   gnot integer default 0,   -- ugnot sent in through calls over the usage window; shown, not ranked
-  uweight real default 0);  -- users weighted by active days (indexer.usage); ranked, while users is shown
+  uweight real default 0,   -- users weighted by active days (indexer.usage); ranked, while users is shown
+  call_at integer,          -- when follow last took a call to it to render it again, even if that render failed
+  failed_at integer,        -- when a scheduled crawl (full, recheck) last failed to render it
+  self_at integer,          -- when its pages last changed with no call to explain it (crawl.learn)
+  self_n integer default 0);  -- how often that was seen
 create index if not exists pages_kind on pages(kind);  -- find_token runs on every search (2026-11-16)
 create table if not exists imports(src text, dst text, primary key(src, dst)) without rowid;
 create table if not exists tx(hash text primary key, height integer, time text, ok integer,
   caller text, kind text, pkg text, func text, coins text) without rowid;
 create table if not exists meta(k text primary key, v text);
 drop table if exists owners;  -- the dropped directory realm's entries (2026-11-15)
+-- token approvals a wallet gave, as its last call left them (put_approvals); the Auth page checks each live
+create table if not exists approvals(
+  owner text not null, pkg text not null,
+  shape text not null,    -- how it is read and undone: grc20, factory or operator (shape_of)
+  ref text not null,      -- the factory token's symbol, '' for the others
+  spender text not null,  -- who may spend (grc20, factory) or move every token (operator)
+  amount text not null,   -- the last amount approved, a decimal string ('1' for an operator)
+  height integer not null, tx text not null,
+  primary key(owner, pkg, shape, ref, spender)) without rowid;
+create table if not exists approve_api(pkg text, func text, shape text not null, rtype text not null,
+  primary key(pkg, func)) without rowid;  -- shape_of once per package and function: deployed code never changes
+create table if not exists token_meta(realm text, symbol text, name text, decimals integer,
+  primary key(realm, symbol)) without rowid;
 """
 ADDED = {"pages": [("kind", "text not null default 'realm'")], "tx": [("coins", "text")],
          "realms": [("users", "integer default 0"), ("imports", "integer default 0"),
                     ("last_height", "integer default 0"), ("code_done", "integer default 0"), ("gnot", "integer default 0"),
-                    ("uweight", "real default 0")]}
+                    ("uweight", "real default 0"), ("call_at", "integer"), ("failed_at", "integer"), ("self_at", "integer"),
+                    ("self_n", "integer default 0")]}
+# The first file to gain self_at seeds the self-changing set from history (seed_self): realms whose current pages
+# were last written by a crawl that rewrote at least SEED_BATCH realms at once, within SEED_DAYS.
+SEED_DAYS, SEED_BATCH = 14, 5
 
 _local = threading.local()
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f​-‏‪-‮⁦-⁩]")
@@ -77,17 +102,52 @@ def db(net="main"):
         cache = _local.c = {}
     c = cache.get(net)
     if c is None:
-        p = path(net)
-        os.makedirs(os.path.dirname(p), exist_ok=True)
-        c = sqlite3.connect(p, timeout=30, check_same_thread=False)
-        c.executescript(SCHEMA)
-        for table, cols in ADDED.items():  # indexes built before a column existed gain it in place
-            have = {r[1] for r in c.execute(f"pragma table_info({table})")}
-            for col, decl in cols:
-                if col not in have:
-                    c.execute(f"alter table {table} add column {col} {decl}")
-        cache[net] = c
+        c = cache[net] = connect(path(net))
     return c
+
+
+def connect(p):
+    """A connection to the index file p, which gains the tables and columns it lacks (ADDED) in place."""
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    c = sqlite3.connect(p, timeout=30, check_same_thread=False)
+    c.executescript(SCHEMA)
+
+    def missing():
+        return [(t, col, decl) for t, cols in ADDED.items() for col, decl in cols
+                if col not in {r[1] for r in c.execute(f"pragma table_info({t})")}]
+    if missing():
+        # one process adds them: the web server, its workers and the crawlers open the file at the same time
+        c.execute("begin immediate")
+        try:
+            todo = missing()
+            for t, col, decl in todo:
+                c.execute(f"alter table {t} add column {col} {decl}")
+            if ("realms", "self_at") in [(t, col) for t, col, _ in todo]:
+                n = seed_self(c, int(time.time()))
+                c.execute("insert or replace into meta values('self_seeded', ?)", (str(n),))
+                print(f"self-changing set seeded with {n} realms from the crawls of the last {SEED_DAYS} days", flush=True)
+            c.commit()
+        except BaseException:
+            c.rollback()
+            raise
+    return c
+
+
+def seed_self(c, now):
+    """Seed the self-changing set (realms.self_at) when the index first gains it, so the first rechecks know where
+    to look (2026-12-08). Until then one crawl stamped every page it rewrote with one time, and the daily full crawl
+    rendered every realm again, while follow renders only the few realms a block calls: a realm whose current pages
+    were last written by a crawl that rewrote at least SEED_BATCH realms at once, within SEED_DAYS, changed while
+    no call made follow render it, so it is taken to change on its own until a week of rechecks says otherwise.
+    A crawl that wrote more than half of the realms is an index's first build, not a change. Returns how many."""
+    rows = c.execute("""select realm, max(crawled_at) from pages where kind='realm' and realm like 'gno.land/r/%'
+                        group by realm""").fetchall()
+    batch = collections.Counter(ts for _, ts in rows if ts and ts >= now - SEED_DAYS * 86400)
+    big = {ts for ts, n in batch.items() if SEED_BATCH <= n <= len(rows) / 2}
+    seeds = [r for r, ts in rows if ts in big]
+    # self_n 0: a guess, which a realm's first recheck confirms with a change on its own or clears (unseed)
+    c.executemany("update realms set self_at=?, self_n=0 where realm=?", [(now, r) for r in seeds])
+    return len(seeds)
 
 
 def clean(s, n):
@@ -108,21 +168,117 @@ def path_words(url):
     return " ".join(w for w in re.split(r"[/:._\-$?=&]+", re.sub(r"^gno\.land/|^user:", "", url)) if w)
 
 
+def _note(col):
+    return f"insert into realms(realm,{col}) values(?,?) on conflict(realm) do update set {col}=excluded.{col}"
+
+
+# What a page says without its numbers (2026-12-08): a page that prints the block height, a clock, a countdown or a
+# counter changes at every render while the words a search finds in it stay the same. Numbers with their separators
+# become 0, the word after a number loses its plural ("1 vote", "2 votes"), and long hex strings (hashes) become #.
+NUMBER = re.compile(r"\d+(?:[.,:/\-]\d+)*")
+HEX = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+COUNTED = re.compile(r"\b0 ([A-Za-z]+)")
+
+
+def _one(word):
+    w = word.lower()
+    if w.endswith("ies") and len(w) > 4:
+        return w[:-3] + "y"
+    if w.endswith(("ses", "xes", "ches", "shes")):
+        return w[:-2]
+    return w[:-1] if w.endswith("s") and not w.endswith("ss") and len(w) > 2 else w
+
+
+def gist(md):
+    """A page's markdown with its numbers and hashes masked: two renders with the same gist say the same words."""
+    return COUNTED.sub(lambda m: "0 " + _one(m.group(1)), NUMBER.sub("0", HEX.sub("#", md or "")))
+
+
 def put_realm(entry, pages, ts, height, kind="realm"):
     """Replace the pages of one kind of one entry. pages = [(url, title, body, md)]. Unchanged
-    entries are not rewritten: the disks are worn, and most do not change between crawls."""
+    entries are not rewritten: the disks are worn, and most do not change between crawls. Returns whether it
+    rewrote them: 0 when it did not, 1 when only what the crawler reads from the markdown changed (a title or text,
+    after a change to how pages are read) or only its numbers did (gist: a block height, a clock, a counter), 2 when
+    the markdown's words did, the node's own answer, which is what a recheck learns from (crawl.learn).
+    Rendered pages (kind realm) also note when they were rendered, realms.crawled_at, changed or not; source,
+    tokens and accounts do not: tokens() wrote it every night, which said a realm was rendered when it was not."""
     pages = [(u, clean(t, TITLE_MAX), clean(b, BODY_MAX), clean(m, MD_MAX)) for u, t, b, m in pages]
     c = db()
     old = c.execute("select url, title, body, md from pages where realm=? and kind=? order by url", (entry, kind)).fetchall()
+    changed = sorted(old) != sorted(pages)
+    said = sorted((u, gist(m)) for u, _, _, m in old) != sorted((u, gist(m)) for u, _, _, m in pages)  # its words changed
     with c:
-        if sorted(old) != sorted(pages):
+        if changed:
             c.executemany("delete from fts where url=?", [(r[0],) for r in old])
             c.execute("delete from pages where realm=? and kind=?", (entry, kind))
             for url, title, body, md in pages:
                 c.execute("insert or replace into pages(url,realm,title,body,md,crawled_at,height,kind) values(?,?,?,?,?,?,?,?)",
                           (url, entry, title, body, md, ts, height, kind))
                 c.execute("insert into fts(url,title,path,body) values(?,?,?,?)", (url, title, path_words(url), body))
-        c.execute("insert into realms(realm,crawled_at) values(?,?) on conflict(realm) do update set crawled_at=excluded.crawled_at", (entry, ts))
+        if kind == "realm":
+            c.execute(_note("crawled_at"), (entry, ts))
+        else:
+            c.execute("insert or ignore into realms(realm) values(?)", (entry,))
+    return 2 if said else 1 if changed else 0
+
+
+def failed(entry, ts):
+    """Note that a scheduled crawl (full, recheck) could not render a realm: its pages stay as they were, the next
+    full crawl tries it again, and it waits behind the others for its next recheck. Left first in line, realms that
+    keep failing would stand together at the front of every run, and FAILS_MAX of them in a row would stop it."""
+    c = db()
+    with c:
+        c.execute(_note("failed_at"), (entry, ts))
+
+
+def called(entries, ts):
+    """Note that follow took a call to each of these realms (or a deploy) to render it again, before it renders:
+    a change seen later is the call's when this is newer than the realm's last render (crawl.learn)."""
+    c = db()
+    with c:
+        c.executemany(_note("call_at"), [(e, ts) for e in entries])
+
+
+def self_changed(entries, ts):
+    """Note that these realms' pages changed with no call to explain it (crawl.learn)."""
+    c = db()
+    with c:
+        c.executemany("update realms set self_at=?, self_n=coalesce(self_n, 0) + 1 where realm=?", [(ts, e) for e in entries])
+
+
+def unseed(entries):
+    """Take the seeds (seed_self's guesses, self_n 0) among these realms out of the self-changing set: a recheck
+    rendered them and their words did not change on their own, so history saw numbers move, or a call follow
+    missed. Realms that once changed on their own (self_n 1 or more) stay for their week. Returns how many."""
+    c = db()
+    with c:
+        return c.executemany("update realms set self_at=null where realm=? and self_n=0 and self_at is not null",
+                             [(e,) for e in entries]).rowcount
+
+
+def before(entry):
+    """(when its pages were last rendered, when follow last took a call to it) for a realm with rendered pages, read
+    before a crawl saves new ones, or None for a realm never rendered."""
+    return db().execute("""select crawled_at, call_at from realms where realm=?
+                           and exists (select 1 from pages where url=? and kind='realm')""", (entry, entry)).fetchone()
+
+
+Render = collections.namedtuple("Render", "crawled failed call self_at pages")
+
+
+def renders():
+    """What the index knows of each realm's renders: {realm: Render}, the times of its last render (crawled), its
+    last failed render in a scheduled crawl (failed), the last call follow took to render it (call) and its last
+    change on its own (self_at), and whether it has rendered pages at all (pages)."""
+    c = db()
+    have = {r for (r,) in c.execute("select realm from pages where kind='realm' and url=realm")}
+    return {r: Render(cr, fa, ca, sa, r in have) for r, cr, fa, ca, sa in c.execute(
+        "select realm, crawled_at, failed_at, call_at, self_at from realms where realm like 'gno.land/r/%'")}
+
+
+def turn(s):
+    """When a crawl last had its turn at a realm (a Render): its last render or failed render, None if neither."""
+    return max((t for t in (s.crawled, s.failed) if t is not None), default=None) if s else None
 
 
 def drop_realm(entry):
@@ -194,6 +350,142 @@ def put_coins(rows):
     c = db()
     with c:
         c.executemany("update tx set coins=? where hash=? and coins is not ?", [(clean(co, 300), h.upper(), clean(co, 300)) for h, co in rows])
+
+
+INTS = {"int", "int64", "int32", "uint", "uint64", "uint32"}
+SYMBOL = re.compile(r"^[A-Za-z0-9_.\-]{1,32}\Z")  # a factory token's symbol, which the Auth check puts into an expression
+
+
+def _plain(params):
+    """(name, type) of a function's parameters as a transaction passes them: a crossing function's realm
+    argument (a type naming .uverse.realm) comes from the chain, never from the caller."""
+    out = [(p.get("Name", ""), p.get("Type", "")) for p in params or []]
+    return out[1:] if out and ".uverse.realm" in out[0][1] else out
+
+
+APPROVE_RULES = "2"  # the version of shape_of's rules: a change asks again what they turned away (crawl.approvals)
+
+
+def shape_of(sigs, func):
+    """How one package's Approve or SetApprovalForAll is read and undone, from its signatures (chain.signatures),
+    as (shape, the read's result type), or ('', '') for anything else:
+      grc20     Approve(spender, amount) and Allowance(owner, spender) -> integer; undone by Approve(spender, 0)
+      factory   Approve(key, spender, amount) and Allowance(key, owner, spender), the key a symbol or an id, named
+                alike in both; undone the same way
+      operator  SetApprovalForAll(operator, bool) and IsApprovedForAll(owner, operator) bool; undone with false
+    Reads are positional, so parameter names only turn away a read that names the spender (or operator) first or
+    the owner second: names were once required word for word, and tokens whose Allowance says (o, spender) or
+    (ownerAddr, spender), and a launchpad keyed by id, had every approval dropped (2026-12-07).
+    Other Approve functions approve a claim, a task or a member, not a spender (the testnet has dozens), and a
+    GRC721 Approve(to, token id) has no undo: the ledger refuses an empty address and clears it when the token moves."""
+    by = {s.get("FuncName"): s for s in sigs or []}
+    fn, plain = by.get(func), _plain((by.get(func) or {}).get("Params"))
+    types, names = [t for _, t in plain], [n.lower() for n, _ in plain]
+
+    def read(name, n):
+        """(result type, parameter names) of name(n strings) with one result, else ('', [])."""
+        s, ps = by.get(name), _plain((by.get(name) or {}).get("Params"))
+        res = [r.get("Type", "") for r in (s or {}).get("Results") or []]
+        if not s or len(ps) != n or any(t != "string" for _, t in ps) or len(res) != 1:
+            return "", []
+        return res[0], [p.lower() for p, _ in ps]
+
+    def owner_first(owner, other, *others):
+        return not any(w in owner for w in others) and "own" not in other
+    if not fn:
+        return "", ""
+    if func == "Approve" and len(types) == 2 and types[0] == "string" and types[1] in INTS:
+        rt, ns = read("Allowance", 2)
+        return ("grc20", rt) if rt in INTS and owner_first(ns[0], ns[1], "spend") else ("", "")
+    if func == "Approve" and len(types) == 3 and types[:2] == ["string", "string"] and types[2] in INTS and "spend" in names[1]:
+        rt, ns = read("Allowance", 3)
+        return ("factory", rt) if rt in INTS and ns[0] == names[0] and owner_first(ns[1], ns[2], "spend") else ("", "")
+    if func == "SetApprovalForAll" and types == ["string", "bool"]:
+        rt, ns = read("IsApprovedForAll", 2)
+        return ("operator", "bool") if rt == "bool" and owner_first(ns[0], ns[1], "operat", "spend") else ("", "")
+    return "", ""
+
+
+def approve_shape(pkg, func):
+    """The stored (shape, result type) of a package's function, or None if it was never looked at."""
+    return db().execute("select shape, rtype from approve_api where pkg=? and func=?", (pkg, func)).fetchone()
+
+
+def put_approve_shape(pkg, func, shape, rtype):
+    c = db()
+    with c:
+        c.execute("insert or replace into approve_api values(?,?,?,?)", (pkg, func, shape, rtype))
+
+
+def recheck_shapes():
+    """After shape_of's rules change (APPROVE_RULES): forget the packages they turned away, so each is asked again,
+    and fold every approval again from genesis, since a package's calls were skipped while its shape was unknown.
+    Rows already folded stay until the new fold passes them: the last call per key stands either way."""
+    c = db()
+    with c:
+        c.execute("delete from approve_api where shape = ''")
+        c.execute("delete from meta where k = 'approvals_height'")
+        c.execute("insert or replace into meta values('approve_rules', ?)", (APPROVE_RULES,))
+
+
+def put_approvals(rows):
+    """Fold approval calls (indexer.approvals, in chain order) into the approvals table: the last call for an
+    (owner, token, spender) is what stands, and one that approves nothing (0, false) removes the row. Calls in
+    packages whose shape is not known (approve_shape '') are skipped. Every field is chain input: addresses must
+    look like addresses, amounts like integers, symbols like SYMBOL. An amount is read as the chain read it: until
+    v1.8 a call's integer argument could carry a sign ('+100' approved 100, '-0' took it back), so the history from
+    genesis has such calls, and only a negative amount is skipped (2026-12-07: '+100' was left out, and stood)."""
+    c = db()
+    shapes = {(p, f): s for p, f, s in c.execute("select pkg, func, shape from approve_api")}
+    with c:
+        for owner, pkg, func, n, a1, a2, a3, h, tx in rows:
+            shape = shapes.get((pkg, func))
+            if shape == "grc20" and n == 2:
+                ref, spender, amt = "", a1, a2
+            elif shape == "factory" and n == 3:
+                ref, spender, amt = a1, a2, a3
+            elif shape == "operator" and n == 2 and a2 in ("true", "false"):
+                ref, spender, amt = "", a1, "1" if a2 == "true" else "0"
+            else:
+                continue
+            if not (ADDR.match(owner) and ADDR.match(spender) and re.fullmatch(r"[+-]?[0-9]{1,40}", amt)) or (ref and not SYMBOL.match(ref)):
+                continue
+            key, amt = (owner, clean(pkg, 200), shape, ref, spender), int(amt)
+            if amt == 0:
+                c.execute("delete from approvals where owner=? and pkg=? and shape=? and ref=? and spender=?", key)
+            elif amt > 0:
+                c.execute("insert or replace into approvals values(?,?,?,?,?,?,?,?)", key + (str(amt), int(h), clean(tx, 64).upper()))
+
+
+def approvals_of(owner, net="main", n=60):
+    """The approvals an owner last left standing, the most recent first: [(pkg, shape, ref, spender, amount,
+    height, tx, result type)]. Whether each still holds is the node's to say (auth.live). An approval to the owner
+    itself lets nothing else act for it, so it is not one (2026-12-07: wallets that approved their own address)."""
+    return db(net).execute("""select a.pkg, a.shape, a.ref, a.spender, a.amount, a.height, a.tx, coalesce(s.rtype, '')
+                              from approvals a left join approve_api s on s.pkg = a.pkg
+                                and s.func = case a.shape when 'operator' then 'SetApprovalForAll' else 'Approve' end
+                              where a.owner=? and a.spender <> a.owner order by a.height desc limit ?""", (owner, n)).fetchall()
+
+
+def put_token_meta(rows):
+    """rows = [(realm, name, symbol, decimals)] of every GRC20 token (indexer.token_meta), replacing what was
+    there; an unchanged list is not rewritten (worn disks)."""
+    new = sorted({(clean(r, 200), clean(s, 32)): (clean(r, 200), clean(s, 32), clean(n, 80), max(0, min(int(d), 30)))
+                  for r, n, s, d in rows}.values())
+    c = db()
+    if new == sorted(c.execute("select realm, symbol, name, decimals from token_meta")):
+        return
+    with c:
+        c.execute("delete from token_meta")
+        c.executemany("insert into token_meta values(?,?,?,?)", new)
+
+
+def token_of(realm, symbol=None, net="main"):
+    """(symbol, name, decimals) of the token a realm keeps (a factory keeps one per symbol), or None if it
+    keeps none or several and the symbol does not say which."""
+    rows = db(net).execute("select symbol, name, decimals from token_meta where realm=?" + (" and symbol=?" if symbol else ""),
+                           (realm, symbol) if symbol else (realm,)).fetchall()
+    return rows[0] if len(rows) == 1 else None
 
 
 def amount(raw, decimals):
@@ -346,9 +638,11 @@ def find_token(q, net="main"):
     t = q.strip().lower()
     if not t or len(t) > 80:
         return []
+    # the box's % and _ are text here, not LIKE wildcards: "%" put five unrelated tokens first (2026-12-05)
+    e = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     rows = db(net).execute("""select url, title from pages where kind='token' and
-                              (lower(title) = ? or lower(title) like ? or lower(title) like ?)""",
-                           (t, "% (" + t + ")", t + " (%")).fetchall()
+                              (lower(title) = ? or lower(title) like ? escape '\\' or lower(title) like ? escape '\\')""",
+                           (t, "% (" + e + ")", e + " (%")).fetchall()
     return [r for r in (entry_result(u, net) for u, _ in rows[:5]) if r]
 
 

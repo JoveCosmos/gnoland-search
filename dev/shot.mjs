@@ -39,12 +39,19 @@ const tap = async sel => {
 const typeIn = async text => { await ev(`(() => { const q = document.getElementById("q"); q.value = ${JSON.stringify(text)}; q.dispatchEvent(new Event("input")); })()`); };
 
 await cdp("Runtime.enable"); await cdp("Page.enable"); await cdp("Log.enable");
+// the phone and tablet sizes say so in their user agent too (the Tools menu goes by that, not by a touch screen)
+const DESK = (await cdp("Browser.getVersion")).result?.userAgent || await ev("navigator.userAgent");
+const PHONE = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+const device = phone => cdp("Emulation.setUserAgentOverride", phone
+  ? { userAgent: PHONE, userAgentMetadata: { platform: "Android", platformVersion: "14", architecture: "", model: "Pixel 8", mobile: true } }
+  : { userAgent: DESK, userAgentMetadata: { platform: "Linux", platformVersion: "", architecture: "x86", model: "", mobile: false } });
 const sizes = [["phone", 390, 844, true], ["p375", 375, 812, true], ["p360", 360, 780, true], ["small", 320, 640, true], ["land", 844, 390, true], ["tablet", 768, 1024, true], ["desk", 1440, 860, false]];
 let moved = 0;
 for (const scheme of ["dark", "light"]) for (const [name, w, h, mobile] of sizes) {
   const tag = `${name}-${scheme}`;
   await cdp("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: mobile ? 2 : 1, mobile });
   await cdp("Emulation.setTouchEmulationEnabled", { enabled: mobile, maxTouchPoints: mobile ? 5 : 1 });
+  await device(mobile);
   await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: scheme }, { name: "prefers-reduced-motion", value: "reduce" }] });
   await cdp("Page.navigate", { url: URL0 }); await sleep(300);
   await ev(`localStorage.clear()`);  // the day/night choice is remembered; each run starts from the system setting

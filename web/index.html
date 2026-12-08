@@ -21,7 +21,7 @@
 <link rel="stylesheet" href="/base.css">
 <script src="/theme.js"></script>
 <style>
-  /* Sections: sr- search bar (with home and day/night inside it), rs- results, rd- reader.
+  /* Sections: sr- search bar (with home and day/night inside it), rs- results, rd- reader, tl- tools menu.
      --col is the one content width: the open bar, the results and the page share both edges. */
   html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--ink);
     font: 400 var(--t-m)/1.5 "Space Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -147,6 +147,35 @@
   .hint-net { height: 32px; padding: 0 2px; border: 0; background: none; font: inherit; color: var(--accent);
     text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
   body.open .hint { opacity: 0; pointer-events: none; }
+
+  /* tools: a menu at the top right. Its tool needs the Adena wallet extension, which phone and tablet browsers do not
+     take: a touch screen starts without the menu until app.js knows (.ok on a computer, a touch laptop is one, or
+     wherever Adena is; .off on a phone or tablet without it). Below 1100px wide the open bar reaches the corner, so it
+     rests there then. */
+  .tl { position: fixed; z-index: 4; top: 16px; right: 16px; transition: opacity .25s; }
+  @media (pointer: coarse) { .tl:not(.ok) { display: none; } }
+  .tl.off { display: none; }
+  @media (max-width: 1099px) { body.open .tl { opacity: 0; pointer-events: none; } }
+  .tl-btn { height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 12px 0 16px; border-radius: 20px;
+    border: 1px solid var(--line); background: var(--glass); color: var(--ink); font: 500 var(--t-s)/1 "Space Grotesk", system-ui, sans-serif;
+    cursor: pointer; box-shadow: 0 0 24px var(--glow); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }
+  .tl-btn svg { width: 16px; height: 16px; color: var(--dim); transition: transform .2s var(--ease); }
+  .tl.on .tl-btn svg { transform: rotate(180deg); }
+  @media (hover: hover) { .tl-btn:hover { border-color: var(--accent); } }
+  .tl-menu { position: absolute; top: 48px; right: 0; width: 300px; padding: 6px; border-radius: 16px;
+    background: var(--glass); border: 1px solid var(--line); box-shadow: 0 18px 60px var(--shade);
+    backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+    opacity: 0; visibility: hidden; transform: translateY(-6px); transition: opacity .18s, transform .18s var(--ease), visibility 0s .18s; }
+  .tl.on .tl-menu { opacity: 1; visibility: visible; transform: none; transition: opacity .18s, transform .18s var(--ease); }
+  .tl-item { display: grid; grid-template-columns: 40px 1fr; column-gap: 12px; align-items: center; padding: 10px; border-radius: 12px;
+    color: var(--ink); text-decoration: none; }
+  .tl-item:focus-visible { outline-offset: -2px; }
+  @media (hover: hover) { .tl-item:hover { background: var(--card-on); } }
+  .tl-ico { grid-row: span 2; width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; color: var(--accent);
+    background: var(--mark); }
+  .tl-ico svg { width: 20px; height: 20px; }
+  .tl-item b { font-weight: 600; line-height: 1.3; }
+  .tl-item span { color: var(--dim); font-size: var(--t-xs); line-height: 1.35; }
   @media (prefers-reduced-motion: reduce) { *, .sr-bar::before { animation: none !important; transition: none !important; } }
 </style>
 </head>
@@ -180,6 +209,18 @@
 </div>
 
 <div class="hint" id="hint"><span id="hint-stats"></span><span><span id="hint-how"></span><button class="hint-net" id="hint-net" hidden></button></span><span class="hint-links"><a href="/api">API</a>, <a href="/api#agents">MCP</a>, <a href="https://github.com/JoveCosmos/gnoland-search" target="_blank" rel="noopener noreferrer">GitHub</a></span></div>
+
+<nav class="tl" id="tools" aria-label="Tools">
+  <button class="tl-btn" id="tools-btn" aria-expanded="false" aria-controls="tools-menu">Tools
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+  </button>
+  <div class="tl-menu" id="tools-menu">
+    <a class="tl-item" href="/tools/auth">
+      <span class="tl-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16.5 6.5l3 3M14 9l2 2"/></svg></span>
+      <b>Auth</b><span>See and revoke what can act for your wallet</span>
+    </a>
+  </div>
+</nav>
 
 <script src="/vendor/marked-12.0.2.min.js"></script>
 <script src="/vendor/dompurify-3.5.0.min.js"></script>

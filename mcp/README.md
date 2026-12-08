@@ -9,6 +9,7 @@
 | `read_page` | Read a realm page (live), a package's readme and source, an account, a token or a transaction |
 | `who_imports` | The packages and realms that import a package, most used first |
 | `stats` | What is indexed, up to which block |
+| `wallet_access` | What can still act for a wallet, checked live: its session keys (an AI agent's among them) and the token and NFT approvals that hold. Read only: its owner revokes on the search's Tools > Auth page |
 
 One file, Python 3.10+ standard library only. It signs and sends nothing. Everything it returns was
 written on chain by anyone and is marked as data, not instructions.

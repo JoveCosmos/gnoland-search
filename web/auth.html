@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f3f4fb" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#05060d" media="(prefers-color-scheme: dark)">
+<title>Auth for gno.land wallets</title>
+<meta name="description" content="See the session keys and token approvals your gno.land wallet has given, and take any of them back.">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Auth for gno.land wallets">
+<meta property="og:description" content="See the session keys and token approvals your gno.land wallet has given, and take any of them back.">
+<meta property="og:url" content="/tools/auth">
+<meta property="og:image" content="/og.jpg">
+<meta name="twitter:card" content="summary">
+<link rel="icon" type="image/png" sizes="32x32" href="/icon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/base.css">
+<script src="/theme.js"></script>
+<style>
+  /* Section: au- (the Auth tool). The search's tokens, fonts and glass; the orbit is a canvas that reads the
+     tokens (auth.js), the list beside it says the same in text. Its wallet is a browser extension: a phone or tablet
+     without Adena gets one line (body.au-hand), a touch laptop the tool. Every line that changes has its room from the first paint. */
+  html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--ink);
+    font: 400 var(--t-m)/1.5 "Space Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { background:
+      radial-gradient(ellipse 70% 60% at 30% 40%, var(--glow), transparent 70%),
+      radial-gradient(ellipse at 50% -10%, var(--bg0), var(--bg) 62%) fixed; }
+  /* a faint drafting grid over the whole page */
+  body::before { content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+    background-image: linear-gradient(rgba(var(--ln), .045) 1px, transparent 1px), linear-gradient(90deg, rgba(var(--ln), .045) 1px, transparent 1px);
+    background-size: 44px 44px; mask-image: radial-gradient(ellipse at 40% 45%, #000 20%, transparent 80%);
+    -webkit-mask-image: radial-gradient(ellipse at 40% 45%, #000 20%, transparent 80%); }
+  .au-top, .au-main, .au-phone { position: relative; z-index: 1; }
+  a { color: var(--accent); }
+  button { font: inherit; }
+
+  .au-top { height: 64px; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 24px; }
+  .au-back { justify-self: start; display: inline-flex; align-items: center; gap: 10px; height: 44px; color: var(--accent);
+    text-decoration: none; font-weight: 500; }
+  .au-back svg { width: 20px; height: 20px; }
+  .au-title { display: flex; align-items: baseline; gap: 10px; }
+  .au-title span { font: 500 11px/1 var(--mono); letter-spacing: .18em; color: var(--dim); }
+  .au-title b { font-weight: 600; font-size: var(--t-xl); letter-spacing: .02em; }
+  .au-side { justify-self: end; display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .au-net, .au-wal { height: 32px; display: inline-flex; align-items: center; gap: 8px; padding: 0 12px; border-radius: 16px;
+    border: 1px solid var(--line); background: var(--glass); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+    font: 500 11.5px/1 var(--mono); letter-spacing: .06em; white-space: nowrap; }
+  .au-net[hidden], .au-wal[hidden] { display: none; }
+  .au-net i { width: 7px; height: 7px; border-radius: 50%; background: var(--path); box-shadow: 0 0 10px var(--path); }
+  .au-wal { color: var(--ink); letter-spacing: 0; }
+  .au-ico { width: 40px; height: 40px; border: 0; border-radius: 20px; background: none; color: var(--dim); cursor: pointer;
+    display: grid; place-items: center; }
+  .au-ico svg { width: 20px; height: 20px; }
+  @media (hover: hover) { .au-ico:hover { color: var(--accent); } }
+  #theme .th-sun, :root[data-dark] #theme .th-moon { display: none; }
+  :root[data-dark] #theme .th-sun { display: block; }
+  /* narrow windows: the title gives way first, then the network chip (the stage's top line names the network too) */
+  @media (max-width: 719px) { .au-top { grid-template-columns: 1fr auto; } .au-title { display: none; } .au-back { white-space: nowrap; } }
+  @media (max-width: 479px) { .au-top { padding: 0 16px; } .au-net { display: none !important; } }
+
+  /* the stage (orbit) and the panel (list) side by side; stacked on narrow windows */
+  .au-main { height: calc(100vh - 64px); height: calc(100dvh - 64px); min-height: 560px; display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(440px, 34vw, 580px); gap: 20px; padding: 0 24px 24px; }
+  @media (max-width: 979px) {
+    .au-main { height: auto; grid-template-columns: 1fr; grid-template-rows: 320px auto; }
+    .au-panel { height: 620px; }
+  }
+  .au-stage { position: relative; min-height: 0; border-radius: 22px; overflow: hidden; }
+  .au-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  /* HUD corners: four brackets, drawn by two gradients each */
+  .au-stage::after { content: ""; position: absolute; inset: 10px; pointer-events: none; --c: rgba(var(--ln), .5);
+    background:
+      linear-gradient(var(--c), var(--c)) top left / 22px 1px no-repeat, linear-gradient(var(--c), var(--c)) top left / 1px 22px no-repeat,
+      linear-gradient(var(--c), var(--c)) top right / 22px 1px no-repeat, linear-gradient(var(--c), var(--c)) top right / 1px 22px no-repeat,
+      linear-gradient(var(--c), var(--c)) bottom left / 22px 1px no-repeat, linear-gradient(var(--c), var(--c)) bottom left / 1px 22px no-repeat,
+      linear-gradient(var(--c), var(--c)) bottom right / 22px 1px no-repeat, linear-gradient(var(--c), var(--c)) bottom right / 1px 22px no-repeat; }
+  .au-hud { position: absolute; left: 26px; right: 26px; pointer-events: none; display: flex; justify-content: space-between;
+    gap: 16px; font: 500 11px/16px var(--mono); letter-spacing: .14em; color: var(--dim); white-space: nowrap; }
+  .au-hud.t { top: 22px; } .au-hud.b { bottom: 20px; }
+  .au-hud b { color: var(--accent); font-weight: 500; }
+  .au-hud span { overflow: hidden; text-overflow: ellipsis; }
+  .au-key { display: flex; gap: 16px; letter-spacing: .08em; }
+  .au-key i { display: inline-block; width: 8px; height: 8px; margin-right: 7px; border-radius: 2px; vertical-align: 0; }
+  .au-key .k-s { background: var(--accent); } .au-key .k-t { background: var(--violet); } .au-key .k-o { background: var(--amber); }
+
+  .au-panel { position: relative; min-height: 0; display: flex; flex-direction: column; border-radius: 22px;
+    background: var(--glass); border: 1px solid var(--line); box-shadow: 0 0 48px var(--glow), 0 18px 60px var(--shade);
+    backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); overflow: hidden; }
+  .au-view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .au-view[hidden] { display: none; }
+
+  /* not connected yet, or a note (no wallet here, another network, an error) */
+  .au-gate { justify-content: center; padding: 36px 36px 40px; }
+  .au-kick { font: 500 11px/1 var(--mono); letter-spacing: .2em; color: var(--accent); margin: 0 0 16px; }
+  .au-gate h1 { font-size: 30px; line-height: 1.15; letter-spacing: -.4px; margin: 0 0 14px; text-wrap: balance; }
+  .au-gate p { color: var(--dim); margin: 0 0 24px; max-width: 46ch; }
+  .au-gate .au-fine { font-size: var(--t-xs); margin: 18px 0 0; min-height: 40px; }
+  .au-btns { display: flex; flex-wrap: wrap; gap: 10px; }
+  .au-btn { height: 48px; padding: 0 22px; border-radius: 24px; border: 1px solid var(--line); background: var(--card-on);
+    color: var(--ink); font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 10px; text-decoration: none; }
+  .au-btn svg { width: 18px; height: 18px; }
+  .au-btn.go { background: var(--accent); border-color: transparent; color: var(--bg); box-shadow: 0 0 28px var(--glow); }
+  .au-btn:disabled { opacity: .55; cursor: default; }
+  @media (hover: hover) { .au-btn:not(:disabled):hover { filter: brightness(1.08); } }
+
+  /* the list: a count, Revoke all, one status line, then the rows in two groups */
+  .au-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 22px 22px 6px; }
+  .au-count { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+  .au-count b { font: 500 44px/1 var(--mono); letter-spacing: -2px; min-width: 1.2ch; }
+  .au-count span { color: var(--dim); font-size: var(--t-s); line-height: 1.3; }
+  .au-all { flex: none; height: 40px; padding: 0 18px; border-radius: 20px; border: 1px solid transparent; cursor: pointer;
+    background: var(--danger); color: #fff; font-weight: 600; font-size: var(--t-s); white-space: nowrap; }
+  .au-all:disabled, .au-all[aria-disabled="true"] { opacity: .45; cursor: default; }
+  .au-all[hidden] { display: inline-block; visibility: hidden; }  /* keeps its room: the count line never moves */
+  .au-status { flex: none; height: 22px; padding: 0 22px; margin: 4px 0 8px; font: 400 var(--t-xs)/22px var(--mono); color: var(--dim);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .au-status.bad { color: var(--danger); }
+  .au-status.ok { color: var(--path); }
+  .au-status button { border: 0; padding: 0; background: none; color: var(--accent); font: inherit; text-decoration: underline;
+    text-underline-offset: 3px; cursor: pointer; }
+  .au-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 12px 16px; }
+  .au-group { display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; margin-top: 6px;
+    font: 500 11px/1 var(--mono); letter-spacing: .16em; color: var(--dim); text-transform: uppercase; }
+  .au-group::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, var(--line), transparent); }
+  /* every row one shape: a glyph, a title line, a detail line and the button; long chain text is cut, never wrapped */
+  .au-row { --k: var(--accent); position: relative; display: grid; grid-template-columns: 40px minmax(0, 1fr) auto; align-items: center;
+    gap: 0 12px; height: 68px; padding: 0 10px; margin: 0 0 6px; border-radius: 14px; border: 1px solid transparent;
+    background: var(--card); transition: border-color .15s, background .15s, opacity .35s, height .45s var(--ease), margin .45s var(--ease); }
+  .au-row.tok { --k: var(--violet); }
+  .au-row.op { --k: var(--amber); }
+  .au-row.hot { border-color: var(--k); background: var(--card-on); }
+  .au-row.old { --k: var(--dim); }
+  .au-row.gone { height: 0; margin-bottom: 0; opacity: 0; overflow: hidden; border-width: 0; }
+  .au-glyph { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; color: var(--k);
+    background: radial-gradient(circle at 50% 40%, color-mix(in srgb, var(--k) 22%, transparent), transparent 72%);
+    border: 1px solid color-mix(in srgb, var(--k) 40%, transparent); }
+  .au-glyph svg { width: 18px; height: 18px; }
+  .au-txt { min-width: 0; }
+  .au-t { display: flex; align-items: center; gap: 8px; height: 22px; font-weight: 600; white-space: nowrap; }
+  .au-t > span { overflow: hidden; text-overflow: ellipsis; }
+  .au-chip { flex: none; height: 18px; padding: 0 7px; border-radius: 9px; font: 500 10px/18px var(--mono); letter-spacing: .06em;
+    color: var(--dim); border: 1px solid var(--faint); }
+  .au-d { height: 20px; font: 400 12px/20px var(--mono); color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* how much of a session key's spending limit is used: a hairline under its text */
+  .au-meter { position: absolute; left: 62px; right: 108px; bottom: 7px; height: 2px; border-radius: 1px; background: var(--faint); }
+  .au-meter i { position: absolute; inset: 0 auto 0 0; width: calc(var(--f) * 100%); border-radius: 1px; background: var(--k); }
+  .au-x { height: 34px; padding: 0 14px; border-radius: 17px; border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
+    background: none; color: var(--danger); font-weight: 600; font-size: var(--t-s); cursor: pointer; }
+  .au-x { flex: none; white-space: nowrap; }
+  .au-x:disabled, .au-x[aria-disabled="true"] { opacity: .45; cursor: default; }
+  @media (hover: hover) { .au-x:not(:disabled):not([aria-disabled="true"]):hover { background: color-mix(in srgb, var(--danger) 12%, transparent); } }
+  .au-empty { display: grid; place-items: center; text-align: center; height: 160px; color: var(--dim); padding: 0 24px; }
+  .au-empty b { display: block; color: var(--ink); font-size: var(--t-l); margin-bottom: 4px; }
+  .au-more { padding: 10px 12px 0; font-size: var(--t-xs); color: var(--dim); }
+
+  /* phones and tablets without Adena: one line and the way back */
+  .au-phone { display: none; min-height: 100vh; min-height: 100dvh; padding: 24px; place-items: center; text-align: center; }
+  .au-phone p { max-width: 32ch; margin: 0 auto 18px; color: var(--dim); }
+  .au-phone b { display: block; font-size: var(--t-xl); color: var(--ink); margin-bottom: 8px; }
+  body.au-hand .au-top, body.au-hand .au-main { display: none; }
+  body.au-hand .au-phone { display: grid; }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<header class="au-top">
+  <a class="au-back" href="/">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+    Search gno.land
+  </a>
+  <div class="au-title"><span>TOOLS</span><b>Auth</b></div>
+  <div class="au-side">
+    <span class="au-net" id="net" hidden><i></i><span id="net-name"></span></span>
+    <span class="au-wal" id="wal" hidden></span>
+    <button class="au-ico" id="theme" aria-label="Switch day and night">
+      <svg class="th-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/></svg>
+      <svg class="th-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+    </button>
+  </div>
+</header>
+
+<main class="au-main">
+  <section class="au-stage" aria-hidden="true">
+    <canvas id="orbit"></canvas>
+    <div class="au-hud t"><span id="hud-who">NO WALLET</span><span id="hud-state">STANDBY</span></div>
+    <div class="au-hud b"><span class="au-key"><span><i class="k-s"></i>SESSION KEYS</span><span><i class="k-t"></i>TOKENS</span><span><i class="k-o"></i>NFT OPERATORS</span></span></div>
+  </section>
+
+  <section class="au-panel">
+    <div class="au-view au-gate" id="v-gate">
+      <p class="au-kick">WALLET AUTH</p>
+      <h1 id="gate-h">See what your wallet allows</h1>
+      <p id="gate-p">Apps and other accounts can hold a session key or a token approval that lets them act for you. Find every one this wallet has given, and take any of them back.</p>
+      <div class="au-btns" id="gate-btns">
+        <button class="au-btn go" id="connect">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0z"/><path d="M12 17v4"/></svg>
+          Connect Adena
+        </button>
+      </div>
+      <p class="au-fine" id="gate-fine">Reading is free. Each revoke is a transaction you check and sign in Adena.</p>
+    </div>
+
+    <div class="au-view" id="v-list" hidden>
+      <div class="au-head">
+        <div class="au-count"><b id="count">0</b><span id="count-l">can act for<br>this wallet</span></div>
+        <button class="au-all" id="all" hidden>Revoke all</button>
+      </div>
+      <div class="au-status" id="status" aria-live="polite"></div>
+      <div class="au-list" id="list" tabindex="-1"></div>
+    </div>
+  </section>
+</main>
+
+<div class="au-phone">
+  <div>
+    <p><b>Auth is for computers</b>It works with the Adena wallet extension, which runs in a desktop browser. Open this page on a computer.</p>
+    <a href="/">Back to search</a>
+  </div>
+</div>
+<script type="module" src="/auth.js"></script>
+</body>
+</html>

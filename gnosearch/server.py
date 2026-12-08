@@ -5,6 +5,8 @@ GET /api/page?u=...&net=test     a realm page rendered live from chain (falls ba
                                  copy); packages, source, users and transactions from the index
 GET /api/stats?net=test          counts and the indexed block height
 GET /api/importers?u=...         packages and realms that import a package, most used first
+GET /api/auth?addr=g1...         what can act for an address: its session keys and the token approvals
+                                 that still hold, read live from the node (the Auth page, /tools/auth)
 (/api/search also takes kind=realm|pkg|code|user|token|tx)
 The API is open (any site may call it) and documented at /api, which describes the same routes:
 change both together.
@@ -18,7 +20,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import chain, store
+from . import auth, chain, pool, store
 
 # The MCP tools (mcp/gnoland_search_mcp.py, also a standalone download) served at /mcp too: one implementation.
 _spec = importlib.util.spec_from_file_location("gnoland_search_mcp", os.path.join(os.path.dirname(__file__), "..", "mcp", "gnoland_search_mcp.py"))
@@ -29,6 +31,7 @@ WEB = os.path.join(os.path.dirname(__file__), "..", "web")
 PORT = int(os.environ.get("GNOSEARCH_PORT", "8960"))
 # The public address, for link previews (social sites need full URLs and run no script). Unset, they stay relative.
 SITE = os.environ.get("GNOSEARCH_SITE", "").rstrip("/")
+mcp.SITE = SITE  # where the wallet_access tool tells an agent the wallet's owner revokes
 BIND = os.environ.get("GNOSEARCH_BIND", "127.0.0.1")
 STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/robots.txt": ("robots.txt", "text/plain; charset=utf-8"), "/api": ("api.html", "text/html; charset=utf-8"),
@@ -36,6 +39,7 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js",
           "/api.js": ("api.js", "text/javascript; charset=utf-8"), "/favicon.ico": ("icon-32.png", "image/png"),
           "/icon-32.png": ("icon-32.png", "image/png"), "/icon-192.png": ("icon-192.png", "image/png"),
           "/og.jpg": ("og.jpg", "image/jpeg"),
+          "/tools/auth": ("auth.html", "text/html; charset=utf-8"), "/auth.js": ("auth.js", "text/javascript; charset=utf-8"),
           "/vendor/marked-12.0.2.min.js": ("vendor/marked-12.0.2.min.js", "text/javascript; charset=utf-8"),
           "/vendor/dompurify-3.5.0.min.js": ("vendor/dompurify-3.5.0.min.js", "text/javascript; charset=utf-8")}
 LIVE_URL = re.compile(r"^gno\.land/r/[A-Za-z0-9_./\-]{1,200}(:[^\s]{0,500})?$")   # rendered from the node
@@ -49,15 +53,23 @@ CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' 
        "https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self'; connect-src 'self'; "
        "frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 # requests per second and burst, per visitor; crawlers getting 429 is by design
-LIMITS = {"/mcp": (4, 20), "/api/search": (8, 30), "/api/page": (1, 6), "/api/stats": (1, 5), "/api/importers": (2, 10)}
+LIMITS = {"/mcp": (4, 20), "/api/search": (8, 30), "/api/page": (1, 6), "/api/stats": (1, 5), "/api/importers": (2, 10),
+          "/api/auth": (0.2, 4)}  # a look and a recheck after each revoke; every one is a few node requests
 KINDS = {"realm", "pkg", "code", "user", "token", "tx"}
 LIVE_PER_SEC = 2  # live renders from the node for everyone together; above it, pages come from the index
-# At most WORKERS requests read the index at once; the rest wait their turn, up to WAIT seconds (2026-11-30).
-# Each request has its own thread and connections and needs about 28 MB at its peak, which the allocator keeps
-# afterwards: 16 at once held 470 MB for good and answered fewer searches a second than one at a time.
-WORKERS, WAIT = 4, 10
-INDEXED = {"/api/search", "/api/page", "/api/importers", "/api/stats"}
-_turns = threading.BoundedSemaphore(WORKERS)
+# a live read waits at most LIVE_WAIT for the node's turn and LIVE_TIMEOUT for its answer, then the page comes
+# from the index: renders take 15 to 90 ms, and a node that stopped answering held every page for 20 s (2026-12-05)
+LIVE_TIMEOUT, LIVE_WAIT = 4, 1
+# Index reads run in WORKERS worker processes (pool.py, 2026-12-06), one per core the server may use. A request waits
+# up to WAIT seconds for its turn, then gets 503, and a worker that has not answered after CALL_TIMEOUT is replaced.
+# A turn is taken only around the index read itself: a page read live from the node, or an Auth look asking it,
+# holds none.
+WORKERS, WAIT, CALL_TIMEOUT = int(os.environ.get("GNOSEARCH_WORKERS", "4")), 10, 10
+POOL = pool.Pool(WORKERS, CALL_TIMEOUT)
+# /api/auth reads the index in a turn like the rest, then asks the node outside it (a few paced requests that
+# would hold a turn for seconds): each look is charged its node requests (auth.charge, one budget per node for all
+# visitors), then waits for its node's line (auth.Line: one look at a time per node, in order), all within the
+# look's auth.BUDGET from its request; when either cannot take it, 503 at once with Retry-After
 
 
 class Bucket:
@@ -93,6 +105,10 @@ class Handler(BaseHTTPRequestHandler):
         # a local proxy or tunnel connects from this machine and names the real visitor; trust that header only then
         ip = self.client_address[0]
         return (self.headers.get("CF-Connecting-IP") or ip)[:64] if ip == "127.0.0.1" else ip
+
+    def index(self, name, *args):
+        """pool.CALLS[name](*args) in a worker, in this visitor's turn (pool.Busy, pool.Failed)."""
+        return POOL.call(self.visitor(), WAIT, name, *args)
 
     def send(self, code, body, ctype="application/json", cache="no-store", extra=()):
         b = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
@@ -146,9 +162,6 @@ class Handler(BaseHTTPRequestHandler):
         net = q.get("net", "main")
         if u.path.startswith("/api/") and net not in store.nets():
             return self.send(400, {"error": "unknown network"})
-        turn = u.path in INDEXED
-        if turn and not _turns.acquire(timeout=WAIT):
-            return self.send(503, {"error": "busy, try again"}, extra=[("Retry-After", "2")])
         try:
             if u.path == "/api/search":
                 try:
@@ -163,14 +176,13 @@ class Handler(BaseHTTPRequestHandler):
                 kind = q.get("kind") or None
                 if kind and kind not in KINDS:
                     return self.send(400, {"error": "unknown kind"})
-                r = store.search(term, n, net, kind, offset)
+                r = self.index("search", term, n, net, kind, offset)
                 addr = term.strip()
                 if offset == 0 and store.ADDR.match(addr) and not any(x["url"] == "user:" + addr for x in r["results"]):
                     # any address is findable, even one we never indexed: most exist only from genesis
                     r["results"].insert(0, {"url": "user:" + addr, "realm": "user:" + addr, "kind": "user",
                                             "title": f"{addr[:10]}…{addr[-4:]}", "snippet": "No transactions yet. Open it to see its balance.",
                                             "users": 0, "links": 0, "imports": 0, "txs": 0, "last": 0, "gnot": ""})
-                r["height"] = int(store.meta("height", net=net) or 0)
                 return self.send(200, r)
             if u.path == "/api/page":
                 url = q.get("u", "")
@@ -181,11 +193,12 @@ class Handler(BaseHTTPRequestHandler):
                 md, is_live = None, False
                 if LIVE_URL.match(url) and NODES[net] and live.take("all", LIVE_PER_SEC, LIVE_PER_SEC * 2):
                     try:
-                        md, is_live = store.clean(chain.render(realm, sub, node=NODES[net]), store.MD_MAX), True
+                        md, is_live = store.clean(chain.render(realm, sub, NODES[net], LIVE_TIMEOUT, LIVE_WAIT), store.MD_MAX), True
                     except Exception:
                         pass
                 if md is None:
-                    p = store.page(url, net)
+                    # a turn only for the index: waiting on a node never holds one, so a slow node cannot stall searches
+                    p = self.index("page", url, net)
                     if p:
                         md = p["md"] or ""
                     elif not url.startswith("user:"):
@@ -193,7 +206,7 @@ class Handler(BaseHTTPRequestHandler):
                 if url.startswith("user:") and NODES[net] and live.take("all", LIVE_PER_SEC, LIVE_PER_SEC * 2):
                     # balance and vesting are live from the node, for indexed and never-indexed accounts alike
                     try:
-                        acct, is_live = chain.account(url[5:], node=NODES[net]), True
+                        acct, is_live = chain.account(url[5:], NODES[net], LIVE_TIMEOUT, LIVE_WAIT), True
                         live_md = store.account_md(url[5:], acct)
                         if md:  # the live lines go under the address, above the indexed activity
                             head, rest = md.split("\n")[:4], md.split("\n")[4:]
@@ -207,7 +220,7 @@ class Handler(BaseHTTPRequestHandler):
                 funcs = []
                 if not md.strip() and is_live:  # no page: list what the realm can do instead
                     try:
-                        funcs = chain.funcs(realm, node=NODES[net])[:60]
+                        funcs = chain.funcs(realm, NODES[net], LIVE_TIMEOUT, LIVE_WAIT)[:60]
                     except Exception:
                         pass
                 return self.send(200, {"url": url, "md": md, "live": is_live, "funcs": funcs,
@@ -215,14 +228,40 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/mcp":
                 return self.send(405, {"error": "POST JSON-RPC messages here; this server keeps no event stream"},
                                  extra=[("Allow", "POST")])
+            if u.path == "/api/auth":
+                until = time.monotonic() + auth.BUDGET  # the look's time counts from here, its wait in line included
+                addr, node = q.get("addr", "").strip(), NODES[net]
+                if not auth.valid_addr(addr):
+                    return self.send(400, {"error": "not a gno.land address"})
+                if not node:
+                    return self.send(503, {"error": "no node for this network"})
+                try:  # the node's budget for every look together, then its line: refused at once when either is full,
+                    # and before the index read when not even a one-request look would fit
+                    auth.room(node, until)
+                    rows, more = self.index("candidates", addr, net)
+                    cost = auth.cost(rows)
+                    auth.charge(node, cost)
+                    try:
+                        turn = auth.line(node).enter(cost, until)
+                    except auth.Busy:
+                        auth.charge(node, -cost)  # it never asked the node
+                        raise
+                except auth.Busy as e:
+                    return self.send(503, {"error": "busy, try again"}, extra=[("Retry-After", str(e.retry))])
+                try:
+                    return self.send(200, auth.answer(addr, net, rows, more, node=node, until=until))
+                except chain.QueryError:  # the sessions query failed (auth.answer): nothing half-known is shown
+                    return self.send(503, {"error": "the chain did not answer, try again"}, extra=[("Retry-After", "5")])
+                finally:
+                    auth.line(node).leave(turn)
             if u.path == "/api/importers":
                 path = q.get("u", "")
                 if not re.fullmatch(r"gno\.land/[rp]/[A-Za-z0-9_./\-]{1,200}", path):
                     return self.send(400, {"error": "bad package path"})
-                rows = store.importers(path, net)
+                rows = self.index("importers", path, net)
                 return self.send(200, {"path": path, "importers": [{"path": p, "kind": k, "users": u} for p, k, u in rows]})
             if u.path == "/api/stats":
-                return self.send(200, {**store.stats(net), "nets": store.nets()})
+                return self.send(200, {**self.index("stats", net), "nets": store.nets()})
             if u.path in STATIC:
                 name, ctype = STATIC[u.path]
                 if not os.path.exists(os.path.join(WEB, name)):
@@ -235,19 +274,30 @@ class Handler(BaseHTTPRequestHandler):
                 keep = name.startswith("vendor/")
                 return self.send(200, body, ctype, "public, max-age=31536000, immutable" if keep else "no-cache")
             return self.send(404, {"error": "not found"})
+        except (BrokenPipeError, ConnectionResetError):
+            return  # the visitor left: each key typed drops the search before it; answering again only fails again
+        except pool.Busy:
+            return self.send(503, {"error": "busy, try again"}, extra=[("Retry-After", "2")])
+        except pool.Failed as e:
+            return self.send(500, {"error": str(e)})
         except Exception as e:
             return self.send(500, {"error": type(e).__name__})
-        finally:
-            if turn:
-                _turns.release()
+
+
+class Server(ThreadingHTTPServer):
+    # connections not accepted yet wait in this queue; past it the kernel drops them and the caller tries again a
+    # second or more later. At the default 5, 300 searches sent at once took up to 6.6 s (2026-12-06); at 128 a fifth
+    # of them still waited a second; at 1024 all were answered within 0.6 s.
+    request_queue_size = 1024
 
 
 def main():
     for n in store.nets():
-        store.db(n)
-    print(f"serving {os.path.realpath(WEB)} on {BIND}:{PORT}, " + ", ".join(
+        store.db(n)  # the index files gain new tables and columns here, once, before any worker reads them
+    POOL.start()
+    print(f"serving {os.path.realpath(WEB)} on {BIND}:{PORT} with {WORKERS} workers, " + ", ".join(
         f"{n}: index {store.path(n)} node {NODES[n] or 'none'}" for n in store.nets()), flush=True)
-    ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
+    Server((BIND, PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":
