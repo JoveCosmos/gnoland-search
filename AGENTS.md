@@ -331,6 +331,10 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
 - 2026-12-05: headless Chrome at a desktop size reports `(hover: none)`, which hid the Tools menu in the shots; real
   desktops say `hover`, but the menu and the Auth page now hide on `(pointer: coarse)` alone. A body class named like
   a component (`au-phone` on both) hid the whole page on phones: the body's flag is `au-touch`.
+- 2026-12-08: the Auth page and `wallet_access` say the block a look ended at ("LIVE #1,716,969", "Checked at block
+  1,716,969"), not a time: the chain's own measure, the same on every screen. `/api/auth` carries `height`, which
+  `auth.answer` asks the node for after its reads (`chain.height(node=...)`), because an abci query's own answer says
+  Height 0 on gno. No answer leaves `height` null, and the page falls back to the time.
 - 2026-12-08: `(pointer: coarse)` also turned touch laptops away (a 2-in-1 without its keyboard, a touch-only
   screen), where Adena runs fine. Now Adena present wins, then the user agent decides (Android, iPhone, iPad, "Mobi",
   or a Mac with touch points, which is an iPad asking for the desktop site); the body flag is `au-hand`. The CSS still

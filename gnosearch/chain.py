@@ -127,5 +127,5 @@ def account(addr, node=None, timeout=20, wait=None):
     return a if a.get("address") == addr else None
 
 
-def height():
-    return int(_get(f"{NODE}/status", 10)["result"]["sync_info"]["latest_block_height"])
+def height(node=None, timeout=10, wait=None):
+    return int(_get(f"{node or NODE}/status", timeout, wait)["result"]["sync_info"]["latest_block_height"])

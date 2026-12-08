@@ -156,9 +156,11 @@ def _approval(a):
     who = f"{name} ({spender})" if name and name != spender else spender
     if a.get("shape") == "operator":
         line = f"- {who} can move every NFT of {plain(a.get('pkg'), 200)}"
-    else:
-        amount = plain(a.get("amount_text"), 80) or f"{plain(a.get('amount'), 40)} (base units)"
-        line = f"- {who} can spend {amount} ({plain(a.get('pkg'), 200)})"
+    else:  # worded as the Auth page words it (web/auth.js): the API keeps the symbol apart from the amount
+        what = plain(a.get("symbol"), 60) or f"{plain(a.get('pkg'), 200)} tokens"
+        amount = plain(a.get("amount_text"), 80) or plain(a.get("amount"), 40)
+        units = a.get("decimals") is None and amount != "unlimited"
+        line = f"- {who} can spend {amount} {'base units of ' if units else ''}{what} ({plain(a.get('pkg'), 200)})"
     return line + ("" if a.get("checked", True) else " (not checked just now: the node did not answer in time)")
 
 
@@ -169,7 +171,10 @@ def access_text(r, net):
     head = f"{len(ses) - old + len(apr)} can act for {plain(r.get('addr'), 64)} on {'mainnet' if net == 'main' else 'the testnet'}"
     if old:
         head += f", and {old} expired session key{'s' if old > 1 else ''} the chain still lists until revoked"
-    lines = [UNTRUSTED.rstrip(), "", f"{head}. Checked live at {_when(r.get('checked_at') or time.time())}."]
+    at = _when(r.get("checked_at") or time.time())
+    if isinstance(r.get("height"), int) and r["height"] > 0:  # the chain's own measure first, as the Auth page shows it
+        at = f"block {r['height']:,} ({at})"
+    lines = [UNTRUSTED.rstrip(), "", f"{head}. Checked live at {at}."]
     toks = [a for a in apr if a.get("shape") != "operator"]
     ops = [a for a in apr if a.get("shape") == "operator"]
     for title, rows, fn in (("Session keys, which sign for this wallet without asking it:", ses, _session),

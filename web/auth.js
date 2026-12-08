@@ -24,7 +24,7 @@ const within = (call, ms = 10000) => new Promise(answer => {
   try { Promise.resolve(call()).then(answer, () => answer(null)); } catch { answer(null); }
 });
 
-let wallet = null, net = null, nets = ["main"], rows = [], more = false, busy = false, checkedAt = 0, done = null;
+let wallet = null, net = null, nets = ["main"], rows = [], more = false, busy = false, checkedAt = 0, checkedH = 0, done = null;
 let reads = 0, reading = false, settle = 0;  // the latest list read (only its answer is drawn), one in flight, its follow-up
 const taken = new Map();  // row id -> when a confirmed revoke took it back (SETTLE_MS)
 
@@ -333,11 +333,13 @@ function status(text, cls = "", link = null, tail = "") {
 const again = { text: "check again", go: () => scan() };
 function idle() {
   if (done) return status(done.text, done.cls, done.link, done.tail);
-  if (checkedAt) status(`Checked at ${new Date(checkedAt).toTimeString().slice(0, 5)}`, "", again);
+  // the block the read ended at (the chain's own clock, the same on every screen); the time only if the node did not say
+  if (checkedAt) status(checkedH ? `Checked at block ${checkedH.toLocaleString("en-US")}` : `Checked at ${new Date(checkedAt).toTimeString().slice(0, 5)}`, "", again);
 }
 function hud(state) {
   $("hud-who").textContent = wallet ? `${short(wallet.addr)} / ${NETS[net]?.name.toUpperCase() || "?"}` : "NO WALLET";
-  $("hud-state").replaceChildren(...(state === "LIVE" ? ["LIVE ", el("b", null, new Date(checkedAt).toTimeString().slice(0, 8))] : [state]));
+  const at = checkedH ? "#" + checkedH.toLocaleString("en-US") : new Date(checkedAt).toTimeString().slice(0, 8);
+  $("hud-state").replaceChildren(...(state === "LIVE" ? ["LIVE ", el("b", null, at)] : [state]));
 }
 
 // Read the list. Only the latest read is drawn (an older answer arriving last would bring back what a newer one
@@ -358,7 +360,7 @@ async function scan(quiet) {
     const d = await r.json().catch(() => null);
     if (my !== reads || !wallet || wallet.addr !== me || net !== on) return;  // a newer read, another wallet or network
     if (!d || !Array.isArray(d.sessions) || !Array.isArray(d.approvals)) throw new Error("Could not read this wallet");
-    checkedAt = Date.now(); more = !!d.more;
+    checkedAt = Date.now(); checkedH = Number.isSafeInteger(d.height) && d.height > 0 ? d.height : 0; more = !!d.more;
     let list = [...d.sessions.map(sessionRow), ...d.approvals.map(approvalRow)];
     // revoked moments ago and still listed: this read may be a block behind the wallet's, so look again shortly
     const now = Date.now();
@@ -516,7 +518,7 @@ async function account(silent) {
   $("v-gate").hidden = true; $("v-list").hidden = false;
   // another wallet or network: nothing of the last one stays on screen, and no "All clear" before the chain says so
   if (changed) {
-    rows = []; more = false; checkedAt = 0; done = null; taken.clear(); clearTimeout(settle); orbit.set([]); $("list").replaceChildren(); $("all").hidden = true;
+    rows = []; more = false; checkedAt = 0; checkedH = 0; done = null; taken.clear(); clearTimeout(settle); orbit.set([]); $("list").replaceChildren(); $("all").hidden = true;
     $("count").textContent = "…"; $("count-l").replaceChildren("can act for", el("br"), "this wallet");
   }
   else if (reading || Date.now() - checkedAt < 3000) return;  // the same wallet, read now or just now (a switch also sends changedNetwork)

@@ -57,14 +57,14 @@ class Tools(unittest.TestCase):
             if route == "/api/page":
                 return {"md": "z" * (m.MAX_TEXT + 50), "live": True}
             if route == "/api/auth":  # the shape gnosearch/auth.py answers in
-                return {"addr": p["addr"], "net": p["net"], "checked_at": 1796700000, "more": True, "sessions": [
+                return {"addr": p["addr"], "net": p["net"], "checked_at": 1796700000, "height": 1716969, "more": True, "sessions": [
                     {"addr": "g1agent", "expired": False, "expires": 1797000000, "paths": ["vm/exec:gno.land/r/demo/counter"],
                      "limit_text": "5 GNOT", "used_text": "0.2 GNOT", "period": 0},
                     {"addr": "g1anything", "expired": False, "expires": 0, "paths": ["*"], "limit_text": "", "used_text": "", "period": 0},
                     {"addr": "g1old", "expired": True, "expires": 1700000000, "paths": ["bank/send"], "limit_text": "1 GNOT",
                      "used_text": "", "period": 86400}], "approvals": [
                     {"pkg": "gno.land/r/gnoland/wugnot", "shape": "grc20", "spender": "g1spender", "who": "gno.land/r/gnoswap/pool",
-                     "amount": "1000", "amount_text": "0.001 wugnot", "symbol": "wugnot", "checked": True},
+                     "amount": "1000", "amount_text": "0.001", "symbol": "wugnot", "decimals": 6, "checked": True},
                     {"pkg": "gno.land/r/x/nft", "shape": "operator", "spender": "g1op", "who": "", "amount": "", "amount_text": "",
                      "symbol": "", "checked": False}]}
             raise m.ToolError("slow down (rate limit)")
@@ -104,6 +104,7 @@ class Tools(unittest.TestCase):
         self.assertEqual(self.calls[-1], ("/api/auth", {"addr": a, "net": "test"}))
         self.assertTrue(text.startswith(m.UNTRUSTED.strip()))  # realm paths and token names are written by anyone
         for part in (f"4 can act for {a} on the testnet, and 1 expired session key the chain still lists until revoked",
+                     "Checked live at block 1,716,969 (2026-12-",
                      "- g1agent: calls gno.land/r/demo/counter; up to 5 GNOT in all (0.2 GNOT used); until 2026-12-",
                      "- g1anything: can do anything this wallet can; spends no GNOT; no end",
                      "- g1old: sends GNOT; up to 1 GNOT per day; expired, still listed until revoked",
@@ -112,6 +113,12 @@ class Tools(unittest.TestCase):
                      "Only the 60 most recent approvals", "with Adena, at https://search.example/tools/auth",
                      "does not limit tokens"):
             self.assertIn(part, text)
+        # the symbol comes apart from the amount (as /api/auth answers); unknown decimals say base units, as the page does
+        self.assertIn("can spend 1,000 base units of GBLD (gno.land/r/demo/defi/grc20factory)", m._approval(
+            {"pkg": "gno.land/r/demo/defi/grc20factory", "shape": "factory", "spender": "g1s", "who": "", "amount": "1000",
+             "amount_text": "1,000", "symbol": "GBLD", "decimals": None}))
+        self.assertIn("can spend unlimited GNS", m._approval({"pkg": "p", "shape": "grc20", "spender": "g1s", "amount_text": "unlimited",
+                                                              "symbol": "GNS", "decimals": None}))
         n = len(self.calls)
         for bad in ("g1short", "G1" + "q" * 38, a + " x", ""):  # never asked for: the address is checked first
             self.assertTrue(self.call("wallet_access", address=bad)["isError"], bad)

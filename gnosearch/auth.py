@@ -335,5 +335,13 @@ def answer(addr, net, rows, more, node=None, until=None):
         r = {k: v for k, v in r.items() if k != "rtype"}
         r["amount_text"] = "" if r["shape"] == "operator" else amount_text(r["amount"], r["decimals"])
         approvals.append(r)
+    # the block the look ended at, which the page shows rather than a clock: the chain's own measure, the same on every
+    # screen (2026-12-08). A query's own answer says Height 0 on gno, so the node is asked once more; no answer, no block
+    height = None
+    try:
+        wait, timeout = _limits(until)
+        height = chain.height(node=node, timeout=timeout, wait=wait) if wait else None
+    except Exception:
+        pass
     return {"addr": addr, "net": net, "sessions": sessions, "approvals": approvals, "more": more,
-            "checked_at": int(time.time())}
+            "checked_at": int(time.time()), "height": height}

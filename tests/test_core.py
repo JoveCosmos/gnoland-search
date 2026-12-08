@@ -1295,6 +1295,14 @@ class Auth(unittest.TestCase):
                 auth.answer(OWNER, "main", [], False, node="n", until=time.monotonic() - 0.1)
         self.assertEqual(len(asked), 1)
 
+    def test_a_look_says_the_block_it_ended_at(self):
+        # the page shows the block, not a clock (2026-12-08); the query's own answer says Height 0, so the node is asked
+        quiet = dict(sessions=lambda a, node=None, **k: [])
+        with stub(chain, height=lambda node=None, timeout=10, wait=None: 1716969 if node == "n" else 0, **quiet):
+            self.assertEqual(auth.answer(OWNER, "test", [], False, node="n")["height"], 1716969)
+        with stub(chain, height=fail(OSError("connection refused")), **quiet):
+            self.assertIsNone(auth.answer(OWNER, "test", [], False, node="n")["height"])  # the time stands alone then
+
     def test_a_token_the_index_cannot_tell_is_counted_in_base_units(self):
         # 2026-12-07: a 6-decimal token missing from the indexer's token list showed amounts a million times too large
         store.put_approve_shape("gno.land/r/t/untold", "Approve", *store.shape_of(GRC20_SIGS, "Approve"))
