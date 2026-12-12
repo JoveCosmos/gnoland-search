@@ -165,7 +165,9 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
   pages (`FAILS_MAX` failures in a row stop a crawl when the node then does not answer its status either: realms
   that fail on their own, a Render past the node's time limit, must not stop every run), a source read that fails leaves the entry
   unread for a later run, and a full crawl drops no path when more than `DROP_MAX` of them are missing
-  from the node's list (`crawl.stale`). Deployed paths never leave the chain (2026-11-25).
+  from the node's list (`crawl.stale`). Deployed paths never leave the chain (2026-11-25). Deploys parked for a
+  package approver (`chain.inert_paths`, the node's `vm/qinertpaths`) are not packages yet: full drops them
+  without counting them toward that limit, and renders them as new realms once enabled (2026-12-12).
 - Snippets are built only for the results returned (`store._snippets`), after ranking and caps.
 - The search box reaches SQL only through `fts_query`: word characters only, each word quoted,
   at most `WORDS_MAX` words of `WORD_MAX` characters, prefix match only from `PREFIX_MIN` letters.
@@ -459,3 +461,7 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
 - 2026-12-07: the chain matches a session's allowed path by whole segments, so `vm/exec:gno.land` reaches every realm;
   the page said "Calls gno.land". And `p.get("net") in NETS` let `constructor` through as a network from a link: own
   keys only (`Object.hasOwn`).
+- 2026-12-12: both chains park every deploy until a package approver enables it (the "inert" code submission
+  policy). Follow indexes a deploy from its transaction, but `vm/qpaths` lists only enabled packages, so a day of
+  hackathon deploys to mainnet left 102 of 915 indexed paths missing from the node's list, and full refused to run.
+  `vm/qinertpaths` lists the parked ones; `crawl.stale` no longer counts them.

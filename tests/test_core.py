@@ -592,6 +592,28 @@ class Paths(unittest.TestCase):
         with self.assertRaises(SystemExit):
             crawl.stale(have, set(have[:150]))
 
+    def test_deploys_waiting_for_approval_go_without_stopping_the_crawl(self):
+        # 2026-12-12: 102 of 915 mainnet paths were hackathon deploys parked for a package approver, and full refused
+        have = [f"gno.land/r/a/x{i:03d}" for i in range(200)]
+        parked = set(have[150:])
+        self.assertEqual(crawl.stale(have, set(have[:150]), parked), have[150:])
+        with self.assertRaises(SystemExit):  # a list cut short still stops it, waiting deploys or not
+            crawl.stale(have, set(have[:100]), parked)
+
+    def test_the_node_is_asked_for_its_parked_deploys(self):
+        asked = []
+        with stub(chain, abci=lambda path, data, **k: asked.append((path, data)) or "gno.land/r/a/x\ngno.land/p/a/y\n"):
+            self.assertEqual(chain.inert_paths("gno.land/"), ["gno.land/r/a/x", "gno.land/p/a/y"])
+        self.assertEqual(asked, [(f"vm/qinertpaths?limit={chain.PATHS_MAX}", "gno.land/")])
+        with stub(chain, abci=lambda path, data, **k: "\n".join(f"gno.land/r/a/x{i}" for i in range(chain.PATHS_MAX))), \
+                self.assertRaises(chain.QueryError):
+            chain.inert_paths("gno.land/")
+        # a node that cannot list them leaves them counted as missing: past the limit, refused rather than dropped
+        out = io.StringIO()
+        with stub(chain, inert_paths=fail(chain.QueryError("unknown query path"))), contextlib.redirect_stdout(out):
+            self.assertEqual(crawl.waiting(), set())
+        self.assertIn("parked list error", out.getvalue())
+
 
 class Crawl(unittest.TestCase):
     def test_a_failed_request_keeps_the_pages(self):
@@ -757,8 +779,9 @@ class Nightly(unittest.TestCase):
         def realm(r):
             asked.append(r)
             return [(r, "new", "new", "# new")], set()
-        with stub(chain, height=lambda: 7000, paths=lambda prefix: realms if prefix == "gno.land/r/" else []), \
-                stub(crawl, crawl_realm=realm, stale=lambda have, live: [], code=lambda e: None, jumps=lambda w: None,
+        with stub(chain, height=lambda: 7000, paths=lambda prefix: realms if prefix == "gno.land/r/" else [],
+                  inert_paths=lambda prefix: []), \
+                stub(crawl, crawl_realm=realm, stale=lambda have, live, parked: [], code=lambda e: None, jumps=lambda w: None,
                      users=lambda h: ({}, {}), tokens=lambda h: 0, txs=lambda top: None, approvals=lambda top: None,
                      coins=lambda: None, SETTLE=0), \
                 stub(indexer, usage=lambda lo, hi: ({}, {}, {}, {}), top_height=lambda: 7003, token_meta=lambda: [],
@@ -1032,8 +1055,8 @@ class Follow(unittest.TestCase):
         # 2026-12-07: it stopped full after the whole crawl, so the day's signals, height and full_at were never written
         store.meta("full_at", 0)
         signals = []
-        with stub(chain, height=lambda: 7000, paths=lambda prefix: []), \
-                stub(crawl, stale=lambda have, live: [], crawl=lambda realms, h, budget=None, turn=False, tally=None: crawl.Tally(),
+        with stub(chain, height=lambda: 7000, paths=lambda prefix: [], inert_paths=lambda prefix: []), \
+                stub(crawl, stale=lambda have, live, parked: [], crawl=lambda realms, h, budget=None, turn=False, tally=None: crawl.Tally(),
                      code=lambda e: None, jumps=lambda w: None,
                      users=lambda h: ({}, {}), tokens=lambda h: 0, txs=lambda top: None,
                      approvals=fail(RuntimeError("statement timeout")), coins=lambda: None), \

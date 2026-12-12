@@ -423,15 +423,29 @@ def where():
           f" via {'INDEXER_RO_URL' if os.environ.get('INDEXER_RO_URL') else 'nothing (INDEXER_RO_URL unset)'}", flush=True)
 
 
-def stale(have, live):
+def stale(have, live, parked=frozenset()):
     """Indexed paths the node no longer lists, to drop. Deployed paths never leave the chain, so only a few
     go (paths touched by transactions that never became packages); many missing means the node's list is
-    wrong, and trusting it would empty the index, so the crawl stops before changing anything."""
+    wrong, and trusting it would empty the index, so the crawl stops before changing anything. A deploy parked
+    until a package approver enables it (waiting) is no package yet: it goes too, without counting toward that
+    limit, and comes back as a new realm once enabled (2026-12-12: 102 of 915 mainnet paths were hackathon
+    deploys waiting for approval, and the crawl refused)."""
     gone = sorted(set(have) - set(live))
-    if len(gone) > max(10, DROP_MAX * len(have)):
-        raise SystemExit(f"refused: {len(gone)} of {len(have)} indexed paths are missing from the node's list"
-                         f" of {len(live)}; nothing was changed")
+    lost = [p for p in gone if p not in parked]
+    if len(lost) > max(10, DROP_MAX * len(have)):
+        raise SystemExit(f"refused: {len(lost)} of {len(have)} indexed paths are missing from the node's list"
+                         f" of {len(live)} and are not waiting for approval; nothing was changed")
     return gone
+
+
+def waiting():
+    """The node's parked deploys (chain.inert_paths). A node that cannot say leaves them counted as missing, as
+    before the list existed: past the limit the crawl then refuses rather than drops."""
+    try:
+        return set(chain.inert_paths("gno.land/"))
+    except chain.QueryError as e:
+        print("parked list error:", one_line(e), flush=True)
+        return set()
 
 
 def full():
@@ -441,10 +455,14 @@ def full():
     where()
     t0 = time.time()
     h = chain.height()
-    realms, pkgs = chain.paths("gno.land/r/"), chain.paths("gno.land/p/")
+    realms, pkgs, parked = chain.paths("gno.land/r/"), chain.paths("gno.land/p/"), waiting()
     have = [r for (r,) in store.db().execute("select realm from realms where realm like 'gno.land/%'")]
-    for old in stale(have, set(realms) | set(pkgs)):
+    gone = stale(have, set(realms) | set(pkgs), parked)
+    for old in gone:
         store.drop_realm(old)
+    if parked:
+        print(f"parked: {len(parked)} deploys wait for a package approver, {sum(p in parked for p in gone)} of them"
+              f" dropped from the index until enabled", flush=True)
     live = set(realms) | set(pkgs)
     since, todo = follow_height(), unrendered(realms, store.renders())
     done = crawl(todo, h, turn=True)

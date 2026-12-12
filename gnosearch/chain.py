@@ -76,6 +76,15 @@ def paths(prefix):
     return out
 
 
+def inert_paths(prefix):
+    """Deploys under a prefix that are parked until a package approver enables them (the "inert" code submission
+    policy, gno v1.8): sent and accepted, but no package yet, so paths() does not list them. Capped like paths."""
+    out = [p.strip() for p in abci(f"vm/qinertpaths?limit={PATHS_MAX}", prefix).splitlines() if p.strip()]
+    if len(out) >= PATHS_MAX:
+        raise QueryError(f"the node listed {len(out)} parked paths under {prefix}, its most; the list may be cut")
+    return out
+
+
 def render(realm, sub="", node=None, timeout=20, wait=None):
     """A realm page as markdown. realm = 'gno.land/r/x/y', sub = the part after ':'."""
     return abci("vm/qrender", f"{realm}:{sub}", timeout, node, wait)
