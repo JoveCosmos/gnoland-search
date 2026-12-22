@@ -10,6 +10,7 @@ source), user (an account). A new kind must be added here (KIND_WEIGHT), in the 
 (crawl.py), in page() if it is not rendered live, and in the result card (app.js meta()).
 """
 import collections
+import json
 import math
 import os
 import re
@@ -63,7 +64,12 @@ create table if not exists realms(   -- one row per entry (realm, package or use
 create index if not exists pages_kind on pages(kind);  -- find_token runs on every search (2026-11-16)
 create table if not exists imports(src text, dst text, primary key(src, dst)) without rowid;
 create table if not exists tx(hash text primary key, height integer, time text, ok integer,
-  caller text, kind text, pkg text, func text, coins text) without rowid;
+  caller text, kind text, pkg text, func text, coins text) without rowid;  -- of its first message
+-- transactions with several messages (put_messages); one that is not here has one, up to the height read (meta msgs_height).
+-- A table of its own, not a column of tx: code from before it can still write to the same file
+create table if not exists tx_msgs(hash text primary key,
+  n integer not null, coins text not null,  -- how many, and what all of them sent, summed per denomination
+  first text not null) without rowid;       -- JSON: [kind, pkg, func, coins] of the first MSGS_MAX
 create table if not exists meta(k text primary key, v text);
 drop table if exists owners;  -- the dropped directory realm's entries (2026-11-15)
 -- token approvals a wallet gave, as its last call left them (put_approvals); the Auth page checks each live
@@ -347,7 +353,7 @@ def put_txs(rows):
     """rows = [(hash, height, time, ok, caller, kind, pkg, func, coins)], from the indexer."""
     c = db()
     with c:
-        c.executemany("insert or ignore into tx values(?,?,?,?,?,?,?,?,?)",
+        c.executemany("insert or ignore into tx(hash, height, time, ok, caller, kind, pkg, func, coins) values(?,?,?,?,?,?,?,?,?)",
                       [(h.upper(), ht, t, ok, clean(ca, 64), clean(k, 16), clean(p, 200), clean(f, 64), clean(co, 300))
                        for h, ht, t, ok, ca, k, p, f, co in rows])
 
@@ -358,6 +364,28 @@ def put_coins(rows):
     c = db()
     with c:
         c.executemany("update tx set coins=? where hash=? and coins is not ?", [(clean(co, 300), h.upper(), clean(co, 300)) for h, co in rows])
+
+
+MSGS_MAX = 30  # messages kept and listed per transaction; the count and the coins are of all of them
+
+
+def put_messages(rows):
+    """rows = [(hash, kind, pkg, func, coins)], every message of transactions with several, in order. A transaction
+    already stored is left alone: the chain never changes it."""
+    txs = {}
+    for h, *m in rows:
+        txs.setdefault(h.upper(), []).append(m)
+    out = []
+    for h, ms in txs.items():
+        total = {}
+        for m in ms:
+            for n, denom in coin_parts(clean(m[3], 300)):
+                total[denom] = total.get(denom, 0) + n
+        kept = [[clean(k, 16), clean(p, 200), clean(f, 64), clean(co, 300)] for k, p, f, co in ms[:MSGS_MAX]]
+        out.append((h, len(ms), ",".join(f"{n}{d}" for d, n in total.items()), json.dumps(kept, ensure_ascii=False, separators=(",", ":"))))
+    c = db()
+    with c:
+        c.executemany("insert or ignore into tx_msgs values(?,?,?,?)", out)
 
 
 INTS = {"int", "int64", "int32", "uint", "uint64", "uint32"}
@@ -533,14 +561,15 @@ def gnot(ugnot):
     return f"{int(whole):,}" + (f".{frac}" if frac else "")
 
 
+def coin_parts(coins):
+    """'3540000ugnot,7/gno.land/r/x:y' -> [(3540000, 'ugnot'), (7, '/gno.land/r/x:y')]."""
+    parts = (re.fullmatch(r"(\d{1,40})(\S{1,120})", part.strip()) for part in (coins or "").split(","))
+    return [(int(m[1]), m[2]) for m in parts if m]
+
+
 def coins_text(coins):
     """'3540000ugnot,7/gno.land/r/x:y' -> '3.54 GNOT, 7 /gno.land/r/x:y'; '' -> 'nothing'."""
-    out = []
-    for part in (coins or "").split(","):
-        m = re.fullmatch(r"(\d{1,40})(\S{1,120})", part.strip())
-        if m:
-            out.append(f"{gnot(int(m[1]))} GNOT" if m[2] == "ugnot" else f"{int(m[1]):,} {m[2]}")
-    return ", ".join(out) or "nothing"
+    return ", ".join(f"{gnot(n)} GNOT" if d == "ugnot" else f"{n:,} {d}" for n, d in coin_parts(coins)) or "nothing"
 
 
 def meta(k, v=None, net="main"):
@@ -575,10 +604,12 @@ def find_tx(q, net="main", n=5):
     if not HASH.match(q):
         return []
     lo = q.upper()
-    rows = db(net).execute("select hash, height, time, ok, caller, kind, pkg, func from tx where hash >= ? and hash < ? limit ?",
+    rows = db(net).execute("""select t.hash, t.height, t.time, t.ok, t.caller, t.kind, t.pkg, t.func, coalesce(m.n, 1)
+                              from tx t left join tx_msgs m on m.hash = t.hash where t.hash >= ? and t.hash < ? limit ?""",
                            (lo, lo + "G", n)).fetchall()
     return [{"url": f"tx:{h}", "realm": f"tx:{h}", "kind": "tx", "title": f"Transaction {h[:12]}",
-             "snippet": tx_line(ca, k, p, f, ok), "height": ht, "time": t} for h, ht, t, ok, ca, k, p, f in rows]
+             "snippet": tx_line(ca, k, p, f, ok) + (f", and {msgs - 1} more message{'s' if msgs > 2 else ''}" if msgs > 1 else ""),
+             "height": ht, "time": t} for h, ht, t, ok, ca, k, p, f, msgs in rows]
 
 
 def tx_what(kind, pkg, func, ok):
@@ -605,6 +636,12 @@ def entry_result(url, net="main"):
     return {"url": url, "realm": realm, "kind": kind, "title": title, "snippet": snip, "users": users, "links": inbound,
             "imports": imports, "txs": calls if kind == "user" else 0, "last": last,
             "gnot": gnot(ug) if ug and ":" not in url and kind == "realm" else ""}
+
+
+def find_user(q, net="main"):
+    """The account a full address names, whatever pages mention it: as text it stood below its own realms (2026-12-22)."""
+    r = entry_result("user:" + q.strip(), net) if ADDR.match(q.strip()) else None
+    return [r] if r else []
 
 
 def find_path(q, net="main"):
@@ -788,8 +825,8 @@ def _snippets(q, results, net):
 
 
 def _ranked(q, n, net):
-    """The first n results for q, best first: transaction, exact path and token matches, then text."""
-    out = find_tx(q, net) + find_path(q, net)
+    """The first n results for q, best first: transaction, exact address, path and token matches, then text."""
+    out = find_tx(q, net) + find_user(q, net) + find_path(q, net)
     out += [r for r in find_token(q, net) if r["url"] not in {x["url"] for x in out}]
     fq = fts_query(q)
     if not fq:
@@ -837,20 +874,37 @@ def _ranked(q, n, net):
     return out[:n]
 
 
+def tx_md(row, net="main"):
+    """Markdown of a transaction: every message when it has several, and what they sent together. What was sent is said
+    only when it is known: inside the indexer's coins coverage, and once it was read whether there are more messages than
+    the first (meta msgs_height). A swap from GNOT is Approve, Deposit, Swap: the first sends nothing, and "Sent nothing"
+    stood on 4,785 such pages (2026-12-22)."""
+    h, ht, t, ok, ca, k, p, f, co = row
+    many = db(net).execute("select n, coins, first from tx_msgs where hash=?", (h,)).fetchone()
+    lo, hi, read = (meta(x, net=net) for x in ("coins_lo", "coins_hi", "msgs_height"))  # None until known; 0 is genesis
+    covered = lo is not None and int(lo) <= ht <= int(hi) and co is not None
+    n, total, first = (many[0], many[1], json.loads(many[2])) if many else (1, co, [[k, p, f, co]])
+
+    def did(m, sent=""):  # sent: what one of several messages sent, said on its own line of the list
+        w = f"sent {sent}" if sent and m[0] == "send" else tx_what(m[0], m[1], m[2], True) + (f", sent {sent}" if sent else "")
+        return w[:1].upper() + w[1:]
+    md = (f"# Transaction\n\n`{h}`\n\n- Block {ht:,}\n- {t[:19].replace('T', ' ')} UTC\n- {'Succeeded' if ok else 'Failed'}\n"
+          f"- From [{ca}](/u/{ca})\n" + (f"- {n} messages, listed below\n" if many else f"- {did(first[0])}\n"))
+    if covered and (many or (read is not None and ht <= int(read))):
+        md += f"- Sent {coins_text(total)}{' in all' if many and total else ''}{'' if ok else ' (failed, so nothing moved)'}\n"
+    if many:
+        md += "\n" + "".join(f"{i}. {did(m, coins_text(m[3]) if covered and m[3] else '')}\n" for i, m in enumerate(first, 1))
+        if n > len(first):
+            md += f"\nand {n - len(first)} more\n"
+    for r in dict.fromkeys(m[1].removeprefix("gno.land") for m in first if m[1].startswith("gno.land/r/")):
+        md += f"\n[Open {r}]({r})\n"
+    return md
+
+
 def page(url, net="main"):
     if url.startswith("tx:"):
         r = db(net).execute("select hash, height, time, ok, caller, kind, pkg, func, coins from tx where hash=?", (url[3:],)).fetchone()
-        if not r:
-            return None
-        h, ht, t, ok, ca, k, p, f, co = r
-        lo, hi = meta("coins_lo", net=net), meta("coins_hi", net=net)  # None until coverage is known; 0 is genesis
-        md = (f"# Transaction\n\n`{h}`\n\n- Block {ht:,}\n- {t[:19].replace('T', ' ')} UTC\n- {'Succeeded' if ok else 'Failed'}\n"
-              f"- From [{ca}](/u/{ca})\n- {(lambda w: w[:1].upper() + w[1:])(tx_what(k, p, f, True))}\n")
-        if lo is not None and int(lo) <= ht <= int(hi) and co is not None:  # outside the indexer's coins coverage an empty value means unknown
-            md += f"- Sent {coins_text(co)}{'' if ok else ' (failed, so nothing moved)'}\n"
-        if p.startswith("gno.land/r/"):
-            md += f"\n[Open {p.removeprefix('gno.land')}]({p.removeprefix('gno.land')})\n"
-        return {"url": url, "realm": url, "title": "Transaction", "md": md, "crawled_at": 0, "height": ht}
+        return {"url": url, "realm": url, "title": "Transaction", "md": tx_md(r, net), "crawled_at": 0, "height": r[1]} if r else None
     r = db(net).execute("select url, realm, title, md, crawled_at, height from pages where url=?", (url,)).fetchone()
     return dict(zip(["url", "realm", "title", "md", "crawled_at", "height"], r)) if r else None
 

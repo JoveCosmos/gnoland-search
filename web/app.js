@@ -149,7 +149,7 @@ function snippet(s) {  // the server marks matches with \x02 and \x03; build mar
 const plural = (n, word) => `${fmt(n)} ${word}${n === 1 ? "" : "s"}`;
 function meta(it) {
   if (it.kind === "tx") return `Transaction, block ${fmt(it.height)}`;
-  if (it.kind === "user") return it.txs ? `Account, ${plural(it.txs, "message")}` + (it.last ? `, last in block ${fmt(it.last)}` : "") : "Account, no transactions yet";
+  if (it.kind === "user") return it.txs ? `Account, ${plural(it.txs, "message")}` + (it.last ? `, last in block ${fmt(it.last)}` : "") : "Account";  // how many is not known here, and none is not claimed (2026-12-22)
   const bits = [{ pkg: "Package", code: "Source code", token: "Token" }[it.kind] || "Realm"];
   if (it.users) bits.push(`${plural(it.users, "user")} this month`);
   if (it.gnot) bits.push(`${it.gnot} GNOT in`);  // a ready string from the server: sums can pass 2^53
@@ -211,21 +211,36 @@ results.addEventListener("click", e => { const li = e.target.closest("li[data-i]
 
 // ---------- reading a page in place ----------
 // Links in chain pages are untrusted: they show where they go, carry nofollow, and images or
-// embeds are never loaded (the CSP also blocks them); an image becomes a link to its address.
+// embeds are never loaded (the CSP also blocks them); an image becomes a link to its address, or
+// only its words when it stands inside a link, which would else be two links in one.
+// The host after a link is always the real one, whatever the link's own words say (2026-12-22: words
+// that merely contained the host, "adena.app" on a link to dena.app, or held it in a hidden part, left it out).
+const HOST_MAX = 60;
+function realHost(h) { try { return new URL(h).host; } catch { return ""; } }  // as the browser goes there: look-alike letters in their xn-- form, no user@ part
+// the end of a host says who owns it, so a long one is cut at the start
+const hostText = host => host.length > HOST_MAX ? "\u2026" + host.slice(1 - HOST_MAX) : host;
+// the one link that needs no host after it: its whole text is its own address, in plain letters, host first
+function saysItself(a, h, host) {
+  if (a.childNodes.length !== 1 || a.firstChild.nodeType !== Node.TEXT_NODE) return false;
+  const t = a.textContent;
+  return t === host || (t === h && /^[\x21-\x7e]+$/.test(t) && [`https://${host}`, `http://${host}`].some(o => t === o || t.startsWith(o + "/")));
+}
 function tame(frag) {
   for (const img of frag.querySelectorAll("img")) {
-    const src = img.getAttribute("src") || "";
-    const a = /^https?:\/\//i.test(src) ? el("a", null, `Image: ${cut(img.getAttribute("alt") || src, 120)}`) : el("span", "rd-dim", "Image");
-    if (a.tagName === "A") { a.href = src; a.target = "_blank"; a.rel = "nofollow noopener noreferrer"; a.title = src; }
+    const src = img.getAttribute("src") || "", alt = cut(img.getAttribute("alt") || "", 120);
+    const a = img.closest("a[href]") ? el("span", null, alt ? `Image: ${alt}` : "Image")
+      : /^https?:\/\//i.test(src) ? el("a", null, `Image: ${alt || cut(src, 120)}`) : el("span", "rd-dim", "Image");
+    if (a.tagName === "A") a.href = src;
     img.replaceWith(a);
   }
   for (const a of frag.querySelectorAll("a[href]")) {
     const h = a.getAttribute("href");
     if (inPlace(h)) continue;  // another gno.land page, account or package, opened in place
-    if (/^https?:\/\//i.test(h)) {
-      a.target = "_blank"; a.rel = "nofollow noopener noreferrer"; a.title = h;
-      let host = ""; try { host = new URL(h).host; } catch {}
-      if (host && !a.textContent.includes(host)) a.append(" ", el("span", "rd-host", `(${cut(host, 60)})`));
+    const host = /^https?:\/\//i.test(h) ? realHost(h) : "";
+    if (host) {
+      a.className = "rd-out"; a.target = "_blank"; a.rel = "nofollow noopener noreferrer"; a.title = h;
+      for (const e of a.querySelectorAll("[title]")) e.removeAttribute("title");  // it would show in place of the address
+      if (!saysItself(a, h, host)) a.append(" ", el("span", "rd-host", `(${hostText(host)})`));
     } else { a.replaceWith(el("span", null, a.textContent)); }
   }
   return frag;
@@ -251,8 +266,8 @@ async function load(url) {
     if (current !== url) return;
     const md = (d.md || "").replace(/<\/?gno-columns[^>]*>|<gno-columns-sep\s*\/?>/g, "\n");
     const frag = DOMPurify.sanitize(marked.parse(md), { RETURN_DOM_FRAGMENT: true,
-      FORBID_TAGS: ["style", "form", "input", "button", "textarea", "select", "iframe", "object", "embed", "video", "audio", "source", "picture", "svg", "math"],
-      FORBID_ATTR: ["style", "srcset", "id", "class"] });
+      FORBID_TAGS: ["style", "form", "input", "button", "textarea", "select", "iframe", "object", "embed", "video", "audio", "source", "picture", "svg", "math", "marquee", "nobr"],
+      FORBID_ATTR: ["style", "srcset", "id", "class", "hidden"] });
     if (frag.textContent.trim() || frag.querySelector("img")) $("body").replaceChildren(tame(frag));
     else {
       const box = [el("h2", null, cut(short(url), 200)), el("p", "rd-dim", "This realm has no page of its own.")];
@@ -324,6 +339,8 @@ function stats() {
     height = s.height;
     const coarse = matchMedia("(pointer: coarse)").matches;
     $("hint-stats").textContent = `${fmt(s.realms)} realms, ${fmt(s.packages)} packages, ${fmt(s.users)} active accounts` + (coarse ? "" : ", press / to search");
+    // the size follows the text's real length (52: today's counts and a little more, so the lines keep the size of the first paint)
+    $("hint").style.setProperty("--hint-chars", Math.max(52, $("hint-stats").textContent.length));
     $("hint-how").textContent = `Searching ${NETS[net].name.toLowerCase()}` + (nets.length > 1 ? "," : "");
     const other = net === "main" ? "test" : "main";
     $("hint-net").textContent = `switch to ${NETS[other].name.toLowerCase()}`;

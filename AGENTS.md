@@ -25,7 +25,9 @@ by hash prefix (`store.find_tx`), shown from `store.page("tx:...")`.
 - `gnosearch/chain.py`: ABCI queries (`vm/qpaths`, `vm/qrender`, `vm/qfuncs`) and `/status`. Every
   request in a process to one node waits `GNOSEARCH_NODE_GAP` (0.5 s) after the previous one, one at a time;
   the web server's live reads wait at most `LIVE_WAIT` for that turn and `LIVE_TIMEOUT` for the answer, then
-  the page comes from the index.
+  the page comes from the index, or is "busy" (503) when the index lacks it: 404 only when the node itself said there is
+  no such page. A live answer, or that a page ran out of time, is kept 20 times as long as the node took for it (3 s at
+  least), and one visitor's live reads go one at a time and get a tenth of the node's time (`server.Kept`, `NODE_SHARE`).
   `paths()` asks for `PATHS_MAX` (the node's most) and fails on a list that long, which may be cut. An answer longer
   than `ANSWER_MAX` bytes is a failed request, and the node's own time limit for a query a timeout (2026-12-07).
 - `gnosearch/indexer.py`: chain history. `touched_since(h)` tells follow which realms and packages changed,
@@ -84,6 +86,8 @@ by hash prefix (`store.find_tx`), shown from `store.page("tx:...")`.
   that outlive them (a restarted agent loses its key, the chain keeps the session up to 7 days), so an agent can
   check what it left open and ask the owner to revoke at `SITE/tools/auth` (`mcp.SITE`, the server's public
   address). It runs under `/api/auth`'s own per-visitor limits, never anything that signs.
+  In every list chain text stands on one line, a result's title and text in quotes it cannot close, so nothing in a
+  package can pass for one more result (`line`, `quoted`, 2026-12-22).
   The server also answers MCP at `POST /mcp` (no sessions: one request, one answer; GET is 405), loading
   this same file, so the two never differ. Its tools call the API on 127.0.0.1 naming the visitor, so each
   agent has its own rate limits; a foreign `Origin` is refused (a web page may not drive an agent's tools).
@@ -108,7 +112,7 @@ by hash prefix (`store.find_tx`), shown from `store.page("tx:...")`.
 connection limit) to a gno.land transaction indexer. Tables and columns read (also in
 `indexer.COLUMNS`, checked by `tests/test_indexer.py`):
 
-- `gno_tx_msg`: `chain_id`, `tx_hash`, `msg_index`, `height`, `success`, `kind` (`call`, `addpkg`,
+- `gno_tx_msg` (a transaction's messages, `msg_index` from 0): `chain_id`, `tx_hash`, `msg_index`, `height`, `success`, `kind` (`call`, `addpkg`,
   `send`, `run`), `pkg_path`, `func`, `caller`, `args` (only `args[1]` of the two name registrations),
   `coins` (what a message sends, chain text like `3540000ugnot`, comma-joined; NULL when nothing)
   and `ugnot` (its ugnot part as numeric)
@@ -138,7 +142,10 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
   (results, highlights built as `mark` elements around text) or through DOMPurify plus `tame()`
   (pages). Never `innerHTML` a chain string.
 - Pages never load images or embeds from chain links: CSP `img-src 'self'` (only the site's own icon),
-  and `tame()` turns images into links. External links show their host and carry `nofollow noopener noreferrer`.
+  and `tame()` turns images into links (an image inside a link into its words). External links carry `nofollow noopener
+  noreferrer` and always show their real host last, whatever their own words say (2026-12-22): left out only when the
+  whole text is that same address in plain letters, cut at the start when long (the end says who owns it), on screen
+  also in a `pre` or a table. `dev/pageflow.mjs` holds the ways round it that were found; add new ones there.
 - Scripts load from this site only (CSP `script-src 'self'`, 2026-11-25). `web/vendor/` holds marked and DOMPurify
   byte for byte as their npm releases ship them, each with its license; never edit them. The file name carries the
   version, so browsers keep them a year: an upgrade is a new file, its `server.STATIC` line and its script tag,
@@ -253,7 +260,9 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
     user agent, `phoneOrTablet` in app.js and auth.js) gets one line and no menu unless `window.adena` turns up there.
 - Accounts: the index holds active accounts (those that sent a transaction; `stats.users`, shown as
   "active accounts"). Most addresses exist only from genesis balances (3,262,486 on mainnet), so any
-  full `g1` address searched gets a result card even if unindexed, and an account page reads its
+  full `g1` address searched is the first result (`store.find_user`), even if unindexed: that card says nothing about
+  what the account did (`txs` null), since one that began after the last crawl is not in the index either (2026-12-22).
+  An account page reads its
   balance, vesting and signed count live from the node (`chain.account`, `store.account_md`) under
   the live-render cap (2026-11-15).
 - A new indexed field must be added to the schema (`SCHEMA` and `ADDED`, so existing files gain
@@ -276,6 +285,12 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
   Only successful calls count. Sums are Python ints and leave the server as decimal strings
   (`store.gnot`), never JSON numbers: they can pass 2^53. GNOT in is shown, not ranked: money sent
   to a realm can be sent back by the same hand.
+- What a transaction did is all of its messages (2026-12-22): one in 18 has several, and a swap from GNOT is Approve,
+  Deposit, Swap, whose first sends nothing. `tx` keeps the first, `tx_msgs` those with several (how many, the coins
+  summed over all, the first `MSGS_MAX` as JSON; a table of its own, so older code can still write to the same file).
+  `crawl.messages` reads them by its own height (`meta.msgs_height`), in follow `MSG_READS` reads a step, so an index
+  without them catches up by itself in a few dozen steps. Above that height nobody knows whether a transaction has more
+  messages than its first, so its page says nothing about what was sent.
 - The result card is one fixed shape (title, path, two snippet lines, meta; 128 px). The count
   line and list are laid out from the first paint. Fix shape problems on `.rs-card`, never per card.
 - `GNOSEARCH_DB` has no default. Every entry point (services, dev scripts, tests) sets it.
@@ -295,6 +310,7 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
   another network or account mid-run, a busy API, a node a block behind, hostile chain text, the keyboard). Give
   both `--port` when other runs share the machine. After changes to the search box or to what opens and closes a page,
   `node --experimental-websocket dev/boxflow.mjs --url <base url>`: Enter before a slow answer, typing on after a page.
+  After changes to how a page's links or the start screen's lines are shown, `dev/pageflow.mjs` the same way.
 
 ## Traps
 
@@ -392,6 +408,9 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
 
 - 2026-11-16: the resting lines overflowed 360-375px phones with an ellipsis; they now scale one size
   together (`--hint-size`), and dev/shot.mjs fails on any cut text there, with 375 and 360 wide phones added.
+- 2026-12-22: they were cut again at 375px and below once the counts passed 1,000: the size was worked out for a fixed
+  number of characters. It now follows the text's own length (`--hint-chars`), and dev/pageflow.mjs checks 320 to 414 px
+  with counts ten times and more today's. dev/shot.mjs had seen it and still exited 0; it exits 1 now on anything it finds.
 - 2026-11-16: `find_token` ran on every search with no index on `pages.kind` (13 ms a search, enough to
   stop the serial rate-limit smoke test tripping); index `pages_kind`, and the smoke test now fires in parallel.
 
@@ -494,3 +513,5 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
     enough for, and the caret stayed in the box, so what was typed next was searched behind the open page.
   - The Auth page's tests read `textContent`, which is never cut, so an end date nobody could see passed them. A check of
     what a person can read measures what is drawn.
+  - Nothing remembered that a page had run out of time, so one visitor opening one slow page every second held the node's
+    turn: others got 1 of 8 pages live, and sub-pages the index lacks read "No page at this address". See `server.Kept`.

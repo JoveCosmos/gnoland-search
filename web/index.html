@@ -124,7 +124,10 @@
   .rd-body { line-height: 1.65; overflow-wrap: anywhere; min-height: 60vh; }
   .rd-body h1, .rd-body h2, .rd-body h3 { line-height: 1.25; text-wrap: balance; }
   .rd-body a { color: var(--accent); }
-  .rd-body .rd-host { color: var(--dim); font: 400 var(--t-xs) var(--mono); }
+  /* a link out wraps wherever it stands (a pre, a table), so its host is never pushed out of sight, and the host reads
+     left to right whatever the text around it does */
+  .rd-body .rd-out { white-space: normal; overflow-wrap: anywhere; }
+  .rd-body .rd-host { color: var(--dim); font: 400 var(--t-xs) var(--mono); unicode-bidi: isolate; direction: ltr; }
   .rd-body pre, .rd-body code { font-family: var(--mono); font-size: 13px; }
   .rd-body pre { background: var(--faint); border-radius: 10px; padding: 12px; overflow-x: auto; }
   .rd-body table { border-collapse: collapse; display: block; overflow-x: auto; max-width: 100%; }
@@ -136,9 +139,10 @@
   .hint { position: fixed; z-index: 1; left: 16px; right: 16px; bottom: max(10px, env(safe-area-inset-bottom)); height: 88px;
     display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
     font: 400 var(--hint-size)/20px var(--mono); color: var(--dim); overflow: hidden; transition: opacity .3s;
-    /* both lines one size, scaled down on narrow phones so the whole text fits instead of being cut (2026-11-16):
-       the longest line is ~47 mono characters, about 0.6em each, inside 100vw - 32px */
-    --hint-size: clamp(9.5px, calc((100vw - 32px) / 48 / 0.6), var(--t-xs)); }
+    /* the lines share one size, scaled down on narrow phones so the whole text fits instead of being cut (2026-11-16): the
+       longest line's characters (--hint-chars, set by app.js from the text itself as the counts grow, 2026-12-22), each
+       0.6em wide and a little to spare, inside 100vw - 32px */
+    --hint-chars: 52; --hint-size: min(calc((100vw - 32px) / var(--hint-chars) / .61), var(--t-xs)); }
   .hint > span { max-width: 100%; white-space: nowrap; overflow: hidden; }
   .hint > span + span { height: 32px; display: flex; align-items: center; justify-content: center; gap: .6ch; }
   /* the third line: where developers and agent users go next, one inline link each */

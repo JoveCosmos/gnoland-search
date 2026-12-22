@@ -29,6 +29,22 @@ def stub(module, **fakes):
             setattr(module, k, v)
 
 
+@contextlib.contextmanager
+def web():
+    """The web server on a free port, with fresh rate limits: its address."""
+    import threading
+    from http.server import ThreadingHTTPServer
+    from gnosearch import server
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with stub(server, visitors=server.Bucket()):
+            yield f"http://127.0.0.1:{srv.server_address[1]}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def fail(e):
     def raise_(*a, **k):
         raise e
@@ -376,11 +392,17 @@ class Nodes(unittest.TestCase):
             s.shutdown()
             s.server_close()
 
-    def page(self, u):
+    def page(self, u, who="one"):
         import json
         import urllib.request
-        with urllib.request.urlopen(f"{self.base}/api/page?u={u}", timeout=10) as r:
+        with urllib.request.urlopen(urllib.request.Request(f"{self.base}/api/page?u={u}", headers={"X-Who": who}), timeout=10) as r:
             return r.status, json.load(r)
+
+    def refused(self, u):
+        import urllib.error
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.page(u)
+        return e.exception.code
 
     def test_live_page_needs_no_turn(self):
         s = self.server
@@ -402,6 +424,73 @@ class Nodes(unittest.TestCase):
             status, d = self.page("gno.land/r/a/kept")
         self.assertEqual((status, d["live"], d["md"]), (200, False, "# Kept page"))
         self.assertLess(time.monotonic() - t0, 2)
+
+    def test_one_slow_page_does_not_take_the_node_from_everyone(self):
+        # 2026-12-22: a page that ran out of time was asked again at once, and one visitor opening it every second
+        # turned live pages and Auth looks off for everyone
+        s, asked = self.server, []
+
+        def render(realm, sub="", node=None, timeout=20, wait=None):
+            asked.append(f"{realm}:{sub}")
+            chain._mine.held = 4.0 if "slow" in realm else 0.05
+            if "slow" in realm:
+                raise TimeoutError
+            return "# Live page"
+        store.put_realm("gno.land/r/a/slow", [("gno.land/r/a/slow", "Slow", "slow", "# Stored page")], 1, 1)
+        fresh = dict(visitors=s.Bucket(), live=s.Bucket(), node_time=s.Bucket(), kept=s.Kept(), LIVE_PER_SEC=100)
+        with stub(s, NODES={"main": "http://node", "test": ""}, **fresh), stub(chain, render=render):
+            who, s.Handler.visitor = s.Handler.visitor, lambda h: h.headers.get("X-Who", "one")
+            try:
+                for _ in range(3):  # asked once, then the stored copy stands in
+                    self.assertEqual(self.page("gno.land/r/a/slow")[1]["md"], "# Stored page")
+                self.assertEqual(asked, ["gno.land/r/a/slow:"])
+                self.assertEqual(self.refused("gno.land/r/a/slow:other"), 503)  # another name for it: the visitor's share is spent
+                self.assertEqual(self.refused("gno.land/r/a/quick"), 503)
+                self.assertEqual(len(asked), 1)
+                for _ in range(3):  # everybody else is served live, a repeat within seconds from the answer kept
+                    self.assertEqual(self.page("gno.land/r/a/quick", "two")[1]["live"], True)
+                self.assertEqual(asked[1:], ["gno.land/r/a/quick:"])
+            finally:
+                s.Handler.visitor = who
+
+    def test_slow_pages_opened_at_once_count_one_after_the_other(self):
+        # the second waited behind the first and was let through before the first one's time was counted
+        import threading
+        s, asked, got = self.server, [], []
+
+        def render(realm, sub="", node=None, timeout=20, wait=None):
+            asked.append(sub)
+            time.sleep(0.2)
+            chain._mine.held = 4.0
+            raise TimeoutError
+        fresh = dict(visitors=s.Bucket(), live=s.Bucket(), node_time=s.Bucket(), kept=s.Kept())
+        with stub(s, NODES={"main": "http://node", "test": ""}, **fresh), stub(chain, render=render):
+            ts = [threading.Thread(target=lambda i=i: got.append(self.refused(f"gno.land/r/a/slower:{i}"))) for i in range(3)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+        self.assertEqual((got, len(asked)), ([503] * 3, 1))
+
+    def test_a_visitors_share_of_the_node_comes_back(self):
+        b = self.server.Bucket()
+        self.assertTrue(b.spend("a", 0, 10, 0.5))
+        self.assertFalse(b.spend("a", 0.55, 10, 0.5))
+        self.assertTrue(b.spend("b", 0, 10, 0.5))
+        time.sleep(0.05)
+        self.assertTrue(b.spend("a", 0, 10, 0.5))
+
+    def test_a_page_is_missing_only_when_the_node_says_so(self):
+        # 2026-12-22: with the live reads of the second spent, or the node slow, a real sub-page that is not in the
+        # index read "No page at this address"
+        s, u = self.server, "gno.land/r/a/blog:p/only-on-chain"
+        for error, spent, code in ((chain.QueryError("no such page"), False, 404), (TimeoutError(), False, 503),
+                                   (chain.NodeBusy(), False, 503), (ConnectionRefusedError(), False, 503), (None, True, 503)):
+            fresh = dict(visitors=s.Bucket(), live=s.Bucket(), node_time=s.Bucket(), kept=s.Kept())
+            if spent:
+                fresh["LIVE_PER_SEC"] = 0
+            with stub(s, NODES={"main": "http://node", "test": ""}, **fresh), stub(chain, render=fail(error)):
+                self.assertEqual(self.refused(u), code, repr(error))
+        with stub(s, NODES={"main": "", "test": ""}, visitors=s.Bucket()):  # no node here: the index is all there is
+            self.assertEqual(self.refused(u), 404)
 
     def test_a_long_answer_is_refused(self):
         # 2026-12-07: nothing cuts a session list, tens of MB that the web server held whole to show one look
@@ -437,6 +526,26 @@ class Accounts(unittest.TestCase):
         self.assertIn("- Balance 26.426135 GNOT", md)
         self.assertIn("- Vesting 25.36909 GNOT, from 2026-09-12 to 2028-09-12", md)
         self.assertIn("- No transactions yet", md)
+
+    def test_a_searched_address_comes_first(self):
+        # 2026-12-22: the account ranked like any text, below the realms that mention it, and past the results asked for
+        # the server put a card in its place that said "No transactions yet"
+        import json
+        import urllib.request
+        a, new = "g1" + "z" * 37 + "q", "g1" + "z" * 37 + "y"
+        store.put_realm("user:" + a, [("user:" + a, "someone", f"{a} 29 messages", "# someone")], 1, 1, kind="user")
+        for i in range(6):
+            r = f"gno.land/r/addr{i}/home"
+            store.put_realm(r, [(r, a, f"{a} {a} {new}", f"# {a}")], 1, 1)
+        self.assertEqual(store.search(a, 5)["results"][0]["url"], "user:" + a)
+        self.assertEqual([x["url"] for x in store.search(a, 5, kind="user")["results"]], ["user:" + a])
+        with web() as base:
+            get = lambda q: json.load(urllib.request.urlopen(f"{base}/api/search?q={q}", timeout=10))["results"]
+            self.assertEqual([x["url"] for x in get(a + "&n=1")], ["user:" + a])
+            self.assertNotIn("user", {x["kind"] for x in get(new + "&kind=realm")})  # another kind asked for
+            found = get(new + "&n=3")
+            self.assertEqual((len(found), found[0]["url"], found[0]["txs"]), (3, "user:" + new, None))
+            self.assertNotIn("No transactions", found[0]["snippet"])  # the index lacks it: what it did is not known
 
     def test_no_account(self):
         self.assertIn("No account at this address", store.account_md("g1" + "q" * 38, None))
@@ -615,10 +724,59 @@ class Coins(unittest.TestCase):
                        ("ef" * 32, 5, "2026-11-15 00:00:00", True, "g1" + "a" * 38, "send", "", "", "")])
         store.put_coins([("cd" * 32, "2000000ugnot")])
         store.meta("coins_lo", 10); store.meta("coins_hi", 100)
+        store.db().execute("delete from meta where k='msgs_height'")
+        self.assertNotIn("- Sent 2", store.page("tx:" + "CD" * 32)["md"])  # not read yet whether it has more messages
+        store.meta("msgs_height", 100)
         self.assertIn("Sent 2 GNOT", store.page("tx:" + "CD" * 32)["md"])
         self.assertNotIn("Sent nothing", store.page("tx:" + "EF" * 32)["md"])  # below coverage: unknown, not "nothing"
         store.meta("coins_lo", 0)  # coverage from genesis (2026-11-15: 0 once read as "no coverage")
         self.assertIn("Sent nothing", store.page("tx:" + "EF" * 32)["md"])
+
+    def test_every_message_counts(self):
+        # a swap from GNOT: Approve, Deposit of 8 GNOT, Swap. The page said "Sent nothing", from the first alone
+        a, ht = "g1" + "a" * 38, 60
+        three = [("call", "gno.land/r/gnoland/wugnot", "Approve", ""), ("call", "gno.land/r/gnoland/wugnot", "Deposit", "8000000ugnot"),
+                 ("call", "gno.land/r/gnoswap/router", "Swap", "500000ugnot,7/gno.land/r/x:y")]
+        none = [("call", "gno.land/r/x/y", "Vote", "")] * 40
+        for h, ms, ok in (("a1", three, True), ("a2", three, False), ("a3", none, True), ("a4", none[:1], True)):
+            store.put_txs([(h * 32, ht, "2026-12-22 00:00:00", ok, a, *ms[0])])
+        store.meta("coins_lo", 0); store.meta("coins_hi", 100); store.meta("msgs_height", 59)
+        for h in ("A1", "A2", "A3", "A4"):  # an index from before: nothing is claimed until the messages were read
+            self.assertNotIn("Sent", store.page("tx:" + h * 32)["md"])
+        store.put_messages([(h * 32, *m) for h, ms in (("a1", three), ("a2", three), ("a3", none)) for m in ms])
+        store.meta("msgs_height", 100)
+        md = store.page("tx:" + "A1" * 32)["md"]
+        self.assertIn("- 3 messages, listed below\n- Sent 8.5 GNOT, 7 /gno.land/r/x:y in all\n", md)
+        self.assertTrue(store.find_tx("a1" * 32)[0]["snippet"].endswith("Approve, and 2 more messages"))  # its card says so too
+        self.assertIn("1. Called /r/gnoland/wugnot.Approve\n2. Called /r/gnoland/wugnot.Deposit, sent 8 GNOT\n3. Called /r/gnoswap/router.Swap, sent 0.5 GNOT", md)
+        self.assertEqual((md.count("[Open /r/gnoland/wugnot]"), md.count("[Open /r/gnoswap/router]")), (1, 1))
+        self.assertIn("(failed, so nothing moved)", store.page("tx:" + "A2" * 32)["md"])
+        store.put_txs([("a5" * 32, ht, "2026-12-22 00:00:00", True, a, "send", "", "", "1000000ugnot")])
+        store.put_messages([("a5" * 32, "send", "", "", "1000000ugnot"), ("a5" * 32, "send", "", "", "2000000ugnot")])
+        self.assertIn("- Sent 3 GNOT in all\n\n1. Sent 1 GNOT\n2. Sent 2 GNOT\n", store.page("tx:" + "A5" * 32)["md"])
+        md = store.page("tx:" + "A3" * 32)["md"]
+        self.assertIn("- 40 messages, listed below\n- Sent nothing\n", md)  # true of all of them
+        self.assertIn("30. Called", md); self.assertNotIn("31. Called", md); self.assertIn("and 10 more", md)
+        self.assertIn("- Called /r/x/y.Vote\n- Sent nothing\n", store.page("tx:" + "A4" * 32)["md"])  # one message, as before
+        store.meta("coins_lo", 70)  # outside the coins coverage: the messages, and nothing about coins
+        md = store.page("tx:" + "A1" * 32)["md"]
+        self.assertIn("3 messages", md); self.assertNotIn("ent ", md)
+
+    def test_messages_catch_up_in_small_steps(self):
+        reads = []
+        span = crawl.indexer.TX_SPAN
+        with stub(crawl.indexer, messages=lambda lo, hi: reads.append((lo, hi)) or []):
+            store.db().execute("delete from meta where k='msgs_height'")
+            store.meta("tx_height", 3 * span + 5); store.meta("coins_lo", 0)
+            crawl.messages(2)  # one follow step
+            self.assertEqual((reads, store.meta("msgs_height")), ([(0, span), (span, 2 * span)], str(2 * span)))
+            crawl.messages(2)
+            self.assertEqual((reads[2:], store.meta("msgs_height")), ([(2 * span, 3 * span), (3 * span, 3 * span + 5)], str(3 * span + 5)))
+            crawl.messages(2); crawl.messages()
+            self.assertEqual(len(reads), 4)  # nothing new, nothing read
+            store.meta("msgs_height", 0); store.meta("coins_lo", 500)  # coins not recorded from there on yet: wait
+            crawl.messages()
+            self.assertEqual((len(reads), store.meta("msgs_height")), (4, "0"))
 
     def test_coins_follow_coverage_at_both_ends(self):
         calls = []
@@ -870,7 +1028,7 @@ class Nightly(unittest.TestCase):
         with stub(chain, height=lambda: 7000, paths=lambda prefix: realms if prefix == "gno.land/r/" else [],
                   inert_paths=lambda prefix: []), \
                 stub(crawl, crawl_realm=realm, stale=lambda have, live, parked: [], code=lambda e: None, jumps=lambda w: None,
-                     users=lambda h: ({}, {}), tokens=lambda h: 0, txs=lambda top: None, approvals=lambda top: None,
+                     users=lambda h: ({}, {}), tokens=lambda h: 0, txs=lambda top: None, messages=lambda *n: None, approvals=lambda top: None,
                      coins=lambda: None, SETTLE=0), \
                 stub(indexer, usage=lambda lo, hi: ({}, {}, {}, {}), top_height=lambda: 7003, token_meta=lambda: [],
                      touched_since=lambda h: (set(), h)), \
@@ -984,7 +1142,7 @@ class Recheck(unittest.TestCase):
             raise Stop()  # one step, then out of the loop
         with stub(indexer, touched_since=lambda h: asked.append(h) or ({r}, 6100), top_height=lambda: 6100), \
                 stub(chain, render=fail(TimeoutError())), \
-                stub(crawl, txs=lambda top: None, approvals=lambda top: None, coins=lambda: None, code=lambda e: None,
+                stub(crawl, txs=lambda top: None, messages=lambda *n: None, approvals=lambda top: None, coins=lambda: None, code=lambda e: None,
                      time=types.SimpleNamespace(time=time.time, monotonic=time.monotonic, sleep=sleep)):
             with self.assertRaises(Stop):
                 crawl.follow()
@@ -1133,7 +1291,7 @@ class Follow(unittest.TestCase):
         store.meta("height", 5000)
         store.meta("follow_height", 5000)
         with stub(indexer, touched_since=lambda h: (set(), 5100), top_height=lambda: 5100), \
-                stub(crawl, txs=lambda top: None, approvals=fail(RuntimeError("statement timeout")), coins=lambda: None), \
+                stub(crawl, txs=lambda top: None, messages=lambda *n: None, approvals=fail(RuntimeError("statement timeout")), coins=lambda: None), \
                 stub(crawl.time, sleep=sleep):
             with self.assertRaises(Stop):
                 crawl.follow()
@@ -1146,7 +1304,7 @@ class Follow(unittest.TestCase):
         with stub(chain, height=lambda: 7000, paths=lambda prefix: [], inert_paths=lambda prefix: []), \
                 stub(crawl, stale=lambda have, live, parked: [], crawl=lambda realms, h, budget=None, turn=False, tally=None: crawl.Tally(),
                      code=lambda e: None, jumps=lambda w: None,
-                     users=lambda h: ({}, {}), tokens=lambda h: 0, txs=lambda top: None,
+                     users=lambda h: ({}, {}), tokens=lambda h: 0, txs=lambda top: None, messages=lambda *n: None,
                      approvals=fail(RuntimeError("statement timeout")), coins=lambda: None), \
                 stub(indexer, usage=lambda lo, hi: ({}, {}, {}, {}), top_height=lambda: 7100, token_meta=lambda: []), \
                 stub(store, set_signals=lambda **cols: signals.append(sorted(cols))):

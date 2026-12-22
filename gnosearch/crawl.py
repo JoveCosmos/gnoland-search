@@ -32,6 +32,7 @@ SELF_EVERY = 4 * 3600   # and is rendered again by recheck once its last turn is
 ROUND = 168             # hourly rechecks in which the discovery slices go round all the others once: a week
 DISCOVER_MIN = 5        # realms in one discovery slice at least
 LATE = 6 * 86400        # a realm whose turn is this old joins the next slice, so none waits a week (the health check)
+MSG_READS = 2           # reads of transactions with several messages per follow step (messages)
 SETTLE = 10             # seconds after a change before the indexer is asked for calls: it reads a block a little late
 IMPORT = re.compile(r'"(gno\.land/[pr]/[A-Za-z0-9_./\-]{1,200})"')
 
@@ -415,6 +416,19 @@ def txs(upto):
         store.meta("tx_height", h)
 
 
+def messages(reads=None):
+    """Store every message of the transactions that have several, TX_SPAN blocks per read, from meta msgs_height (unset:
+    from genesis, so an index made before 2026-12-22 is caught up by itself) to the last transaction copied. At most
+    `reads` reads a call: follow takes MSG_READS a step, which keeps up with the chain and walks its history in minutes.
+    A read waits until the indexer has recorded the coins from there on, since what is stored here is not read again."""
+    h, upto, lo = int(store.meta("msgs_height") or 0), int(store.meta("tx_height") or 0), store.meta("coins_lo")
+    while h < upto and lo is not None and int(lo) <= h + 1 and reads != 0:
+        hi = min(h + indexer.TX_SPAN, upto)
+        store.put_messages(indexer.messages(h, hi))
+        h, reads = hi, reads and reads - 1
+        store.meta("msgs_height", h)
+
+
 def approvals(upto):
     """Fold new Approve and SetApprovalForAll calls into the approvals table, TX_SPAN blocks per read, from
     meta approvals_height (unset: from genesis, a one-off backfill of a few dozen reads). A package is asked
@@ -516,6 +530,10 @@ def full():
     except Exception as e:
         print("approvals error:", one_line(e), flush=True)
     cov = coins()
+    try:
+        messages()
+    except Exception as e:  # as with the approvals: follow goes on from there
+        print("messages error:", one_line(e), flush=True)
     # GNOT in is shown only when the indexer's coins cover the whole window; a partly covered window
     # would read as "little was sent" when it was only not recorded yet
     gnot = indexer.gnot_in(h - USAGE_BLOCKS, h) if cov and cov[0] <= h - USAGE_BLOCKS and cov[1] >= h - 1000 else {}
@@ -595,6 +613,10 @@ def follow(every=3.0):
                 code(new)  # a fresh deploy is searchable by its source within seconds too
             if top > h:  # the indexer is the clock: only heights it has read are done
                 txs(top)
+                try:
+                    messages(MSG_READS)
+                except Exception as e:  # its own height too: until it is read, a page says nothing about what was sent
+                    print("messages error:", one_line(e), flush=True)
                 try:
                     approvals(top)
                 except Exception as e:  # the Auth page's candidates keep their own height and are tried again next

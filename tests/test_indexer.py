@@ -1,5 +1,6 @@
 """The indexer tables and columns we read still exist (the explorer owns that schema).
 Skipped without INDEXER_RO_URL; run it with a real read-only login before every deploy."""
+import collections
 import os
 import unittest
 
@@ -23,6 +24,9 @@ class Schema(unittest.TestCase):
         self.assertGreater(top, 0)
         rows = indexer.txs(top - 2000, top)
         self.assertTrue(all(len(r) == 9 for r in rows))
+        many = indexer.messages(top - 50000, top)
+        self.assertTrue(all(len(r) == 5 for r in many))
+        self.assertTrue(all(n > 1 for n in collections.Counter(r[0] for r in many).values()))
         cov = indexer.coverage()
         self.assertTrue(cov is None or cov[0] <= cov[1])
         self.assertIsInstance(indexer.names(), dict)

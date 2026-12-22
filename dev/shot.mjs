@@ -1,5 +1,5 @@
 // Screenshots in headless Chrome at phone, small phone, landscape and desktop, light and dark,
-// and a check that the bar, count line and list do not move while results arrive.
+// and a check that the bar, count line and list do not move while results arrive. Exits 1 when it finds anything.
 //   node --experimental-websocket dev/shot.mjs [--url URL] [--out DIR]
 import { spawn } from "node:child_process";
 import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
@@ -71,6 +71,7 @@ for (const scheme of ["dark", "light"]) for (const [name, w, h, mobile] of sizes
   const r1 = await rects(); await shot(`${tag}-2-searching`);
   await sleep(600);
   const r2 = await rects(); await shot(`${tag}-3-results`);
+  const cards = await ev(`JSON.stringify([...new Set([...document.querySelectorAll(".rs-card")].map(c => c.offsetHeight))])`);
   const redges = await ev(`(() => { const b = document.querySelector(".sr-bar").getBoundingClientRect(), r = document.querySelector(".rs-wrap").getBoundingClientRect();
     return Math.abs(b.left - r.left) < 1.5 && Math.abs(b.right - r.right) < 1.5 ? "" : "misaligned"; })()`);
   if (redges) { moved++; console.log("BAR NOT ALIGNED WITH RESULTS", tag); }
@@ -126,9 +127,9 @@ for (const scheme of ["dark", "light"]) for (const [name, w, h, mobile] of sizes
   await shot(`${tag}-12-api`);
   const apiBad = await ev(`document.documentElement.scrollWidth > innerWidth + 1 ? "horizontal scroll" : [...document.querySelectorAll("[data-o]")].some(s => !s.textContent) ? "address not filled" : ""`);
   if (apiBad) { moved++; console.log("API PAGE", tag, apiBad); }
-  const cards = await ev(`JSON.stringify([...new Set([...document.querySelectorAll(".rs-card")].map(c => c.offsetHeight))])`);
   console.log("shots", tag, "card heights", cards);
 }
 console.log(moved ? `${moved} layouts moved` : "nothing moved");
 console.log(logs.length ? logs.join("\n") : "no console errors");
-ws.close(); chrome.kill(); await new Promise(r => chrome.on("exit", r)); rmSync(PROFILE, { recursive: true, force: true });
+ws.close(); chrome.kill(); await new Promise(r => chrome.on("exit", r)); await sleep(300); rmSync(PROFILE, { recursive: true, force: true, maxRetries: 5 });
+process.exit(moved || logs.length ? 1 : 0);

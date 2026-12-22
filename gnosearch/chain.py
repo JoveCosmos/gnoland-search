@@ -30,21 +30,37 @@ class QueryError(Exception):
     pass
 
 
+class NodeBusy(TimeoutError):
+    """The node's turn did not come in time: it was never asked."""
+
+
+_mine = threading.local()
+
+
+def held():
+    """Seconds the last request of this thread kept its node's turn, 0 when it never got it."""
+    return getattr(_mine, "held", 0.0)
+
+
 def _get(url, timeout, wait=None):
     """wait: seconds to wait for this node's turn, None for as long as it takes (the crawler). One node that
     stopped answering held every caller for its 20 s timeout, the other network's pages too (2026-12-05)."""
     with _paces_lock:
         lock, last = _paces.setdefault(urllib.parse.urlsplit(url).netloc, (threading.Lock(), [0.0]))
+    _mine.held = 0.0
     if not lock.acquire(timeout=-1 if wait is None else wait):
-        raise TimeoutError("the node is busy")
+        raise NodeBusy("the node is busy")
+    t0 = time.monotonic()
     try:  # one request at a time per node, GAP apart
-        gap = last[0] + GAP - time.monotonic()
+        gap = last[0] + GAP - t0
         if gap > 0:
             time.sleep(gap)
+            t0 = time.monotonic()
         with urllib.request.urlopen(url, timeout=timeout) as r:
             body = r.read(ANSWER_MAX + 1)
     finally:
         last[0] = time.monotonic()
+        _mine.held = last[0] - t0
         lock.release()
     if len(body) > ANSWER_MAX:  # not the node's answer about the query (QueryError): a request that failed
         raise ValueError(f"the node's answer is longer than {ANSWER_MAX} bytes")

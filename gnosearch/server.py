@@ -60,6 +60,12 @@ LIVE_PER_SEC = 2  # live renders from the node for everyone together; above it, 
 # a live read waits at most LIVE_WAIT for the node's turn and LIVE_TIMEOUT for its answer, then the page comes
 # from the index: renders take 15 to 90 ms, and a node that stopped answering held every page for 20 s (2026-12-05)
 LIVE_TIMEOUT, LIVE_WAIT = 4, 1
+# A page that keeps the node busy takes the turn of everybody else's pages and Auth looks: one visitor opening one slow
+# page every second turned both off for everyone (2026-12-22). So a live answer is kept KEEP_MIN seconds, and
+# KEEP_TIMES as long as the node took for it, one that never came included: a page takes a twentieth of the node's
+# time at most. And a visitor's live reads may take NODE_SHARE of it, NODE_BURST seconds at once: a tenth, more than
+# a page a second needs (15 to 90 ms each), so other slow pages, or the same one under other names, end there too.
+KEEP_MIN, KEEP_TIMES, NODE_SHARE, NODE_BURST = 3, 20, 0.1, 3
 # Index reads run in WORKERS worker processes (pool.py, 2026-12-06), one per core the server may use. A request waits
 # up to WAIT seconds for its turn, then gets 503, and a worker that has not answered after CALL_TIMEOUT is replaced.
 # A turn is taken only around the index read itself: a page read live from the node, or an Auth look asking it,
@@ -90,7 +96,37 @@ class Bucket:
             return True
 
 
-visitors, live = Bucket(), Bucket()
+    def spend(self, key, cost, rate, burst):
+        """Take what something cost once it is known, below nothing if need be; at cost 0, only look. Whether any is left."""
+        now = time.monotonic()
+        with self.lock:
+            tokens, t = self.b.get(key, (burst, now))
+            tokens = min(burst, tokens + (now - t) * rate) - cost
+            if cost:
+                self.b[key] = (tokens, now)
+            return tokens > 0
+
+
+class Kept:
+    """The last live answers, each until its time is up: the page, or None for one the node did not finish."""
+    def __init__(self):
+        self.lock, self.d = threading.Lock(), {}
+
+    def get(self, key):
+        """(page or None,) while it is kept, else None."""
+        with self.lock:
+            until, v = self.d.get(key, (0, None))
+            return (v,) if time.monotonic() < until else None
+
+    def put(self, key, v, seconds):
+        now = time.monotonic()
+        with self.lock:  # a few a second at most (LIVE_PER_SEC), so the whole is looked through each time
+            self.d = {k: x for k, x in self.d.items() if x[0] > now}
+            self.d[key] = (now + seconds, v)
+
+
+visitors, live, node_time, kept = Bucket(), Bucket(), Bucket(), Kept()
+OWN = [threading.Lock() for _ in range(256)]  # a visitor's live reads go one at a time, so each knows what the last one cost
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -109,6 +145,43 @@ class Handler(BaseHTTPRequestHandler):
     def index(self, name, *args):
         """pool.CALLS[name](*args) in a worker, in this visitor's turn (pool.Busy, pool.Failed)."""
         return POOL.call(self.visitor(), WAIT, name, *args)
+
+    def ask(self, read, *args, more=False):
+        """read(*args) on a node for this visitor, within everybody's live reads a second and the visitor's own share of
+        the node's time; more: a second read for the same page, not counted again. chain.NodeBusy: it was not asked."""
+        who = self.visitor()
+        own = OWN[hash(who) % len(OWN)]
+        if not own.acquire(timeout=LIVE_WAIT):
+            raise chain.NodeBusy("this visitor's last live read is still running")
+        try:
+            if not more and not (node_time.spend(who, 0, NODE_SHARE, NODE_BURST) and live.take("all", LIVE_PER_SEC, LIVE_PER_SEC * 2)):
+                raise chain.NodeBusy("no live read now")
+            try:
+                return read(*args, LIVE_TIMEOUT, LIVE_WAIT)
+            finally:
+                node_time.spend(who, chain.held(), NODE_SHARE, NODE_BURST)
+        finally:
+            own.release()
+
+    def render(self, url, net):
+        """A realm's page from its node, or as it was a moment ago (Kept). chain.QueryError: the node says there is none;
+        any other error: it was not asked or did not answer, which says nothing about the page."""
+        had = kept.get((net, url))
+        if had:
+            if had[0] is None:
+                raise chain.NodeBusy("this page ran out of time a moment ago")
+            return had[0]
+        realm, _, sub = url.partition(":")
+        try:
+            md = store.clean(self.ask(chain.render, realm, sub, NODES[net]), store.MD_MAX)
+        except (chain.QueryError, chain.NodeBusy):
+            raise
+        except Exception:
+            if chain.held() >= min(1, LIVE_TIMEOUT * 0.9):  # it ran out of time; a node that is down fails at once
+                kept.put((net, url), None, KEEP_TIMES * chain.held())
+            raise
+        kept.put((net, url), md, max(KEEP_MIN, KEEP_TIMES * chain.held()))
+        return md
 
     def send(self, code, body, ctype="application/json", cache="no-store", extra=()):
         b = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
@@ -178,35 +251,41 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(400, {"error": "unknown kind"})
                 r = self.index("search", term, n, net, kind, offset)
                 addr = term.strip()
-                if offset == 0 and store.ADDR.match(addr) and not any(x["url"] == "user:" + addr for x in r["results"]):
-                    # any address is findable, even one we never indexed: most exist only from genesis
+                if offset == 0 and kind in (None, "user") and store.ADDR.match(addr) and not any(x["url"] == "user:" + addr for x in r["results"]):
+                    # any address is findable, even one the index lacks: most exist only from genesis, a few began since
+                    # the last crawl, so what it did is not known here (txs null) and the card claims nothing
                     r["results"].insert(0, {"url": "user:" + addr, "realm": "user:" + addr, "kind": "user",
-                                            "title": f"{addr[:10]}…{addr[-4:]}", "snippet": "No transactions yet. Open it to see its balance.",
-                                            "users": 0, "links": 0, "imports": 0, "txs": 0, "last": 0, "gnot": ""})
+                                            "title": f"{addr[:10]}…{addr[-4:]}", "snippet": "Open it to see its balance and activity.",
+                                            "users": 0, "links": 0, "imports": 0, "txs": None, "last": 0, "gnot": ""})
+                    r["more"] = r["more"] or len(r["results"]) > n
+                    r["results"] = r["results"][:n]
                 return self.send(200, r)
             if u.path == "/api/page":
                 url = q.get("u", "")
                 if not (LIVE_URL.match(url) or INDEX_URL.match(url)):
                     return self.send(400, {"error": "bad page address"})
-                realm, _, sub = url.partition(":")
                 t0 = time.perf_counter()
-                md, is_live = None, False
-                if LIVE_URL.match(url) and NODES[net] and live.take("all", LIVE_PER_SEC, LIVE_PER_SEC * 2):
+                md, is_live, unknown = None, False, False
+                if LIVE_URL.match(url) and NODES[net]:
                     try:
-                        md, is_live = store.clean(chain.render(realm, sub, NODES[net], LIVE_TIMEOUT, LIVE_WAIT), store.MD_MAX), True
+                        md, is_live = self.render(url, net), True
+                    except chain.QueryError:
+                        pass  # the node itself says there is no such page
                     except Exception:
-                        pass
+                        unknown = True
                 if md is None:
                     # a turn only for the index: waiting on a node never holds one, so a slow node cannot stall searches
                     p = self.index("page", url, net)
                     if p:
                         md = p["md"] or ""
+                    elif unknown:  # most sub-pages are not in the index: not asked is not "no such page" (2026-12-22)
+                        return self.send(503, {"error": "busy, try again"}, extra=[("Retry-After", "5")])
                     elif not url.startswith("user:"):
                         return self.send(404, {"error": "page not found"})
-                if url.startswith("user:") and NODES[net] and live.take("all", LIVE_PER_SEC, LIVE_PER_SEC * 2):
+                if url.startswith("user:") and NODES[net]:
                     # balance and vesting are live from the node, for indexed and never-indexed accounts alike
                     try:
-                        acct, is_live = chain.account(url[5:], NODES[net], LIVE_TIMEOUT, LIVE_WAIT), True
+                        acct, is_live = self.ask(chain.account, url[5:], NODES[net]), True
                         live_md = store.account_md(url[5:], acct)
                         if md:  # the live lines go under the address, above the indexed activity
                             head, rest = md.split("\n")[:4], md.split("\n")[4:]
@@ -220,7 +299,7 @@ class Handler(BaseHTTPRequestHandler):
                 funcs = []
                 if not md.strip() and is_live:  # no page: list what the realm can do instead
                     try:
-                        funcs = chain.funcs(realm, NODES[net], LIVE_TIMEOUT, LIVE_WAIT)[:60]
+                        funcs = self.ask(chain.funcs, url.partition(":")[0], NODES[net], more=True)[:60]
                     except Exception:
                         pass
                 return self.send(200, {"url": url, "md": md, "live": is_live, "funcs": funcs,

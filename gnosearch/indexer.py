@@ -178,13 +178,25 @@ def names():
 
 
 def txs(lo, hi):
-    """Transactions between two heights with their first message: (hash, height, time, ok, caller, kind, pkg, func, coins)."""
+    """Transactions between two heights with their first message: (hash, height, time, ok, caller, kind, pkg, func, coins).
+    The other messages of those that have several come from messages()."""
     rows = query("""select t.hash, t.height, t.time, t.success, coalesce(m.caller, ''), coalesce(m.kind, ''),
                            coalesce(m.pkg_path, ''), coalesce(m.func, ''), coalesce(m.coins, '')
                     from gno_tx t left join gno_tx_msg m on m.chain_id = t.chain_id and m.tx_hash = t.hash and m.msg_index = 0
                     where t.chain_id = :'chain' and t.height > :'lo'::bigint and t.height <= :'hi'::bigint""",
                  chain=CHAIN, lo=int(lo), hi=int(hi))
     return [(h, int(ht), t, ok == "t", ca, k, p, f, c) for h, ht, t, ok, ca, k, p, f, c in rows]
+
+
+def messages(lo, hi):
+    """Every message of the transactions between two heights that have more than one, in order: (hash, kind, pkg, func,
+    coins). Which transactions those are is told by a second message (msg_index 1); by transaction height, like txs."""
+    return query("""select t.hash, coalesce(m.kind, ''), coalesce(m.pkg_path, ''), coalesce(m.func, ''), coalesce(m.coins, '')
+                    from gno_tx t
+                    join gno_tx_msg s on s.chain_id = t.chain_id and s.tx_hash = t.hash and s.msg_index = 1
+                    join gno_tx_msg m on m.chain_id = t.chain_id and m.tx_hash = t.hash
+                    where t.chain_id = :'chain' and t.height > :'lo'::bigint and t.height <= :'hi'::bigint
+                    order by t.height, t.tx_index, m.msg_index""", chain=CHAIN, lo=int(lo), hi=int(hi))
 
 
 APPROVE_FUNCS = ("Approve", "SetApprovalForAll")  # how a wallet lets a realm or another account use its tokens
