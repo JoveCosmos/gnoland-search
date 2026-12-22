@@ -46,12 +46,45 @@ class Query(unittest.TestCase):
         self.assertEqual(store.fts_query("b"), '"b"')
 
     def test_caps(self):
-        fq = store.fts_query(" ".join(["w" * 100] * 50))
+        fq = store.fts_query(" ".join(chr(97 + i) + "w" * 100 for i in range(20)))
         self.assertEqual(fq.count('"') // 2, store.WORDS_MAX)
         self.assertNotIn("w" * (store.WORD_MAX + 1), fq)
 
+    def test_a_repeated_word_is_asked_once(self):
+        # "b" typed eight times took 4 s and made everybody else's searches ten times slower (2026-12-22)
+        self.assertEqual(store.fts_query("nft NFT nft swap nft"), '"nft" "swap"*')
+
     def test_nothing_to_search(self):
         self.assertIsNone(store.fts_query("<>!? ..."))
+
+
+class Snippets(unittest.TestCase):
+    def cut(self, body, q):
+        return store.snippet(body, store.markers(q)).replace(store.HI0, "[").replace(store.HI1, "]")
+
+    def test_the_words_as_the_index_matches_them(self):
+        self.assertEqual(self.cut("Vote in the Gov DAO today", "dao gov vo"), "[Vote] in the [Gov] [DAO] today")  # the last is a prefix
+        self.assertEqual(self.cut("a daoist dao", "dao x"), "a daoist [dao]")  # the others are whole words
+        self.assertEqual(self.cut("memba_arcade is a memba arcade", "memba_arcade"), "[memba_arcade] is a [memba arcade]")
+        self.assertEqual(self.cut("Un Café à Zürich, İzmir", "cafe zurich izmir"), "Un [Café] à [Zürich], [İzmir]")
+        self.assertEqual(self.cut("only the title matched here", "gnoswap"), "only the title matched here")
+        self.assertEqual(self.cut("", "x"), "")
+
+    def test_a_short_stretch_where_the_most_words_meet(self):
+        far = "swap " + "filler " * 200 + "then you can swap any token here " + "filler " * 200
+        s = self.cut(far, "swap token")
+        self.assertIn("[swap] any [token]", s)
+        self.assertTrue(s.startswith("…") and s.endswith("…"))
+        self.assertLessEqual(len(s.split()), store.SNIP_TOKENS + 1)
+        self.assertTrue(self.cut("One thing. " + "word " * 30 + "end. Pool of tokens and more words follow it here now", "tokens").startswith("…Pool of [tokens]"))
+
+    def test_no_page_makes_it_slow(self):
+        # FTS5's snippet() took over a second on one such page, and a few of them took the word off the search
+        for body, q in (("nft " * 12500, "nft"), ("a" * 50000, "a"), ("xnft" * 12500, "nft"), ("é " * 25000, "e x"),
+                        ("nft___" * 8000, "nft_nft"), ("b c " * 12500, "b c d e f g h")):
+            t = time.perf_counter()
+            self.assertLess(len(self.cut(body, q)), 1000)
+            self.assertLess(time.perf_counter() - t, 0.1, q)
 
 
 class Clean(unittest.TestCase):
@@ -76,6 +109,16 @@ class Extract(unittest.TestCase):
         self.assertIn("link words", t)
         self.assertNotIn("secret", t)
         self.assertNotIn("x.png", t)
+        self.assertEqual(crawl.text_of("[![badge](https://e/b.svg)](https://e) [a [b](/r/x) [c] (d) <b>bold</b> 1 < 2"), "a [b [c] (d) bold 1 < 2")
+
+    def test_no_page_makes_it_slow(self):
+        # "[" 200,000 times kept the crawler busy for minutes, and no other page of that network was renewed (2026-12-22)
+        n = store.MD_MAX
+        for bit in ("[", "![", "<", "](", "[a]", "[a](", "![a](", "# (", "# _", "```", "()", "\n#"):
+            for md in (bit * (n // len(bit)), "# a" + bit * (n // len(bit) - 3) + "b"):
+                t = time.perf_counter()
+                crawl.text_of(md), crawl.title_of(md, "gno.land/r/x")
+                self.assertLess(time.perf_counter() - t, 1, bit)
 
 
 class Ranking(unittest.TestCase):
@@ -270,6 +313,25 @@ class Turns(unittest.TestCase):
             for w in p.turns.idle:
                 w.stop()
 
+    def test_a_failure_is_in_the_log_without_what_was_asked(self):
+        # 2026-12-22: with a damaged text index every search answered 500 and nothing was written anywhere
+        from gnosearch import pool
+        store.search("x")  # the file and its tables are there
+
+        def broken(*a):
+            store.db().execute("select body from no_such_table where 'secret words' = ''")
+        try:
+            broken()
+        except Exception as e:
+            line = pool.failure("search (main)", e)
+        self.assertRegex(line, r"^search \(main\) failed: OperationalError SQLITE_ERROR, at test_core\.py:\d+ broken < ")
+        self.assertNotIn("secret", line)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for _ in range(3):
+                pool.note(line)
+        self.assertEqual(out.getvalue().count("\n"), 1)  # the same failure once a minute, not once a visitor
+
 
 class Nodes(unittest.TestCase):
     """A slow or silent node (2026-12-05): a live page holds no search turn, one node does not hold up the
@@ -397,14 +459,40 @@ class Tokens(unittest.TestCase):
         self.assertNotIn("moved", store.token_md(t, False))  # outside token coverage moves are unknown, not zero
         store.put_realm(r, [("token:" + t["token"], "Gnoswap (GNS)", "Gnoswap GNS token grc20", md)], 1, 1, kind="token")
         store.put_realm(r, [(r, "Gnoswap", "GNS GNS GNS emission of GNS", "")], 1, 1)  # a page full of the symbol
+        store.set_signals(users={r: 131, "gno.land/r/x/pct": 1}, uweight={r: 98.7, "gno.land/r/x/pct": 0.3})
         self.assertEqual(store.search("GNS")["results"][0]["url"], "token:" + t["token"])
         self.assertEqual(store.search("gnoswap")["results"][0]["url"], "token:" + t["token"])  # the exact name too
         # % and _ typed in the box are text, not wildcards that make any token an exact match
         for q in ("%", "%%", "g_s", "_ns", "gnosw%"):
             self.assertEqual(store.find_token(q), [], q)
         store.put_realm("gno.land/r/x/pct", [("token:gno.land/r/x/pct.P_C.0000000", "100% (P_C)", "token grc20", "")], 1, 1, kind="token")
+        store.set_signals(users={r: 131, "gno.land/r/x/pct": 1}, uweight={r: 98.7, "gno.land/r/x/pct": 0.3})
         self.assertEqual([x["url"] for x in store.find_token("p_c")], ["token:gno.land/r/x/pct.P_C.0000000"])
         self.assertEqual([x["url"] for x in store.find_token("100%")], ["token:gno.land/r/x/pct.P_C.0000000"])
+
+    def test_a_copied_name_does_not_pass_the_token_in_use(self):
+        # 2026-12-22: anybody makes a token of any name in one call to a public factory; six copies hid the real one, and
+        # the token registry's page for each (38 packages import the registry) came first for whatever name it was given
+        real, other, factory, reg = "gno.land/r/fake/real", "gno.land/r/fake/other", "gno.land/r/fake/factory", "gno.land/r/fake/reg"
+        token = lambda realm, i, name, sym, holders: (f"token:{realm}.{sym}.{i}", f"{name} ({sym})", f"{name} {sym} token grc20", f"- {holders:,} holders\n")
+        store.put_realm(real, [token(real, 0, "Zedcoin", "ZED", 40)], 1, 1, kind="token")
+        store.put_realm(real, [(real, "Zedcoin home", "about zedcoin", "x")], 1, 1)
+        store.put_realm(other, [token(other, 0, "Zedcoin", "ZED", 5000)], 1, 1, kind="token")  # its own realm, barely used
+        store.put_realm(factory, [token(factory, i, "Zedcoin", s, 9999) for i, s in enumerate(("ZED", "zed", "Zed", "ZEd", "zED", "zEd"))]
+                        + [token(factory, 9, "Walletx", "WALX", 9999)], 1, 1, kind="token")
+        store.put_realm(reg, [(reg, "Token registry", "every token", "x"), (reg + ":walx", "Walletx", "walletx walletx", "# Walletx")], 1, 1)
+        store.put_realm("gno.land/r/fake/wallet", [("gno.land/r/fake/wallet", "A walletx", "a walletx for you", "x")], 1, 1)
+        use = {real: 50.0, other: 0.4, factory: 7.0, "gno.land/r/fake/wallet": 3.0}
+        store.set_signals(uweight=use, users={k: int(v) + 1 for k, v in use.items()}, imports={reg: 38}, inbound={reg: 2})
+        for q in ("zed", "ZED", "zedcoin"):
+            rs = store.search(q)["results"]
+            self.assertEqual(rs[0]["url"], f"token:{real}.ZED.0", q)
+            self.assertEqual([r["users"] for r in rs if r["realm"] == factory][:1], [0], q)  # the factory's users are not the copy's
+        rs = store.search("walletx")["results"]
+        self.assertEqual(rs[0]["url"], "gno.land/r/fake/wallet")
+        self.assertEqual([(r["imports"], r["links"]) for r in rs if r["url"] == reg + ":walx"], [(0, 0)])
+        self.assertEqual([(r["imports"], r["links"]) for r in store.search("token registry")["results"] if r["url"] == reg], [(38, 2)])
+        self.assertEqual(store.find_token("walletx"), [])  # nobody uses one of that name in a realm of its own
 
 
 class Paging(unittest.TestCase):
@@ -1326,12 +1414,21 @@ class Auth(unittest.TestCase):
         with stub(chain, height=fail(OSError("connection refused")), **quiet):
             self.assertIsNone(auth.answer(OWNER, "test", [], False, node="n")["height"])  # the time stands alone then
 
+    def test_an_old_list_of_approvals_says_so(self):
+        # 2026-12-22: with the index standing still a new approval was missing under "All clear, checked at" the newest block
+        with stub(chain, sessions=lambda a, node=None, **k: [], height=lambda node=None, timeout=10, wait=None: 2_455_026):
+            for read_to, late in ((2_455_020, False), (2_455_026 - auth.LATE_BLOCKS, False), (1_333_271, True), (0, True)):
+                d = auth.answer(OWNER, "main", [], False, read_to, node="n")
+                self.assertEqual((d["approvals_height"], d["approvals_late"]), (read_to, late))
+
     def test_a_token_the_index_cannot_tell_is_counted_in_base_units(self):
         # 2026-12-07: a 6-decimal token missing from the indexer's token list showed amounts a million times too large
         store.put_approve_shape("gno.land/r/t/untold", "Approve", *store.shape_of(GRC20_SIGS, "Approve"))
         owner = auth.pkg_addr("gno.land/r/t/untold-owner")
         store.put_approvals([(owner, "gno.land/r/t/untold", "Approve", 2, POOL, "2500000", "", 50, "u1")])
-        rows, more = auth.candidates(owner)
+        store.meta("approvals_height", 77)
+        rows, more, read_to = auth.candidates(owner)
+        self.assertEqual(read_to, 77)
         self.assertEqual((rows[0]["decimals"], rows[0]["symbol"]), (None, ""))
         with stub(chain, sessions=lambda a, node=None, **k: [], evaluate=lambda p, e, node=None, **k: "(slice[(2500000 int64)] []int64)"):
             d = auth.answer(owner, "main", rows, more, node="n")
@@ -1411,7 +1508,7 @@ class Auth(unittest.TestCase):
             # the node's budget is spent: refused at once, before the index read and without asking the node
             asked = []
             with stub(chain, sessions=lambda a, node=None, **k: asked.append(a) or []), stub(auth, _left={"http://node": (0, time.monotonic())}), \
-                    stub(server.Handler, index=lambda self, name, *a: asked.append(name) or ([], False)), \
+                    stub(server.Handler, index=lambda self, name, *a: asked.append(name) or ([], False, 0)), \
                     stub(server, NODES={"main": "http://node", "test": ""}, visitors=server.Bucket()):
                 t0 = time.monotonic()
                 with self.assertRaises(urllib.error.HTTPError) as e:
@@ -1429,7 +1526,7 @@ class Auth(unittest.TestCase):
             for ahead, read in ((22, ["candidates"]), (30, [])):
                 held, asked = line.enter(ahead, time.monotonic() + 60), []
                 try:
-                    with stub(auth, _left={}), stub(server.Handler, index=lambda self, name, *a: asked.append(name) or (four, False)), \
+                    with stub(auth, _left={}), stub(server.Handler, index=lambda self, name, *a: asked.append(name) or (four, False, 0)), \
                             stub(server, NODES={"main": "http://node", "test": ""}, visitors=server.Bucket()):
                         t0 = time.monotonic()
                         with self.assertRaises(urllib.error.HTTPError) as e:

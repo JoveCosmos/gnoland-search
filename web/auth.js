@@ -9,6 +9,7 @@ const short = a => a ? `${a.slice(0, 8)}…${a.slice(-4)}` : "";
 // a path as people read it: without gno.land/, an address inside it cut to its ends (namespaces are addresses)
 const path = p => (p || "").replace(/^gno\.land\//, "").replace(/g1[02-9ac-hj-np-z]{38}/g, a => `${a.slice(0, 6)}…${a.slice(-4)}`);
 const day = s => new Date(s * 1000).toISOString().slice(0, 10);
+const minute = s => new Date(s * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
 const CHAINS = { "gnoland-1": "main", "onyx-1": "test" };  // Adena's network ids for the two networks searched here
 const NETS = { main: { name: "Mainnet", chain: "gnoland-1" }, test: { name: "Testnet", chain: "onyx-1" } };
 // revokes per transaction: each transaction is one check in Adena, and a dozen calls stay well inside any gas limit
@@ -25,6 +26,7 @@ const within = (call, ms = 10000) => new Promise(answer => {
 });
 
 let wallet = null, net = null, nets = ["main"], rows = [], more = false, busy = false, checkedAt = 0, checkedH = 0, done = null;
+let late = "";  // what to say when the search's list of approvals stands behind the chain
 let reads = 0, reading = false, settle = 0;  // the latest list read (only its answer is drawn), one in flight, its follow-up
 const taken = new Map();  // row id -> when a confirmed revoke took it back (SETTLE_MS)
 
@@ -252,16 +254,17 @@ function used(s) {
   return u && l && u[2] === l[2] && BigInt(l[1]) > 0n ? Math.min(1, Number(BigInt(u[1]) * 1000n / BigInt(l[1])) / 1000) : null;
 }
 function sessionRow(s) {
-  // the limit and the end first: the row cuts what does not fit, and how much is used is the hairline under it
+  // the end first, then the limit: the row cuts what does not fit, which on a laptop was the end (2026-12-22), and
+  // how much is used is the hairline under it
   const tok = reaches(s.paths);
   const spend = (s.limit_text ? (s.period ? `${s.limit_text} ${every(s.period).replace("every", "per")}` : `Up to ${s.limit_text}`) : tok ? "Spends no GNOT" : "Spends nothing")
     + (tok ? ", no token limit" : "");
-  const until = s.expires ? (s.expired ? `expired ${day(s.expires)}` : `until ${day(s.expires)}`) : "no end date";
+  const until = s.expires ? (s.expired ? `Expired ${day(s.expires)}` : `Until ${day(s.expires)}`) : "No end date";
   // a key the chain holds but a revoke of one key cannot name (a multisig key: the list has none for it) goes back
   // only with every session key, and its button says so
   return { id: "s:" + s.addr, kind: "session", expired: s.expired, label: brief(s.paths), meter: s.expired ? null : used(s),
-    title: scope(s.paths), detail: `${spend}, ${until}`,
-    tip: `Session key ${s.addr}\n${s.key ? "" : "Only Revoke all keys takes this one back, with every other session key\n"}${s.limit_text ? `${s.used_text || "Nothing"} used of ${s.limit_text}${s.period ? ` ${every(s.period)}` : ""}\n` : ""}`
+    title: scope(s.paths), detail: `${until}, ${spend[0].toLowerCase() + spend.slice(1)}`,
+    tip: `Session key ${s.addr}\n${s.expires ? `${s.expired ? "Ended" : "Ends"} ${minute(s.expires)}` : "No end date"}\n${s.key ? "" : "Only Revoke all keys takes this one back, with every other session key\n"}${s.limit_text ? `${s.used_text || "Nothing"} used of ${s.limit_text}${s.period ? ` ${every(s.period)}` : ""}\n` : ""}`
       + `${tok ? "Its limit counts GNOT only: tokens it moves through the realms it may call are not counted\n" : ""}${s.paths.join("\n")}`,
     chip: s.expired ? "expired" : "", key: s.key || null, addr: s.addr, whole: !s.key };
 }
@@ -302,7 +305,13 @@ function draw() {
   if (ses.length) list.push(group(`Session keys ${ses.length}`), ...ses.map(rowEl),
     el("div", "au-more", "AI agent keys show here too. Turning agents off in Adena does not end them."));
   if (apr.length) list.push(group(`Token approvals ${apr.length}`), ...apr.map(rowEl));
-  if (!rows.length) { const e = el("div", "au-empty"), d = el("div"); d.append(el("b", null, "All clear"), "No session keys, and no token approval that still holds."); e.append(d); list.push(e); }
+  // the search's own list of approvals can stand behind the chain; then nothing found is not all clear
+  if (!rows.length) {
+    const e = el("div", "au-empty"), d = el("div");
+    d.append(...(late ? [el("b", null, "Nothing found yet"), `No session keys. ${late}`]
+      : [el("b", null, "All clear"), "No session keys, and no token approval that still holds."]));
+    e.append(d); list.push(e);
+  } else if (late) list.push(el("div", "au-more", late));
   if (more) list.push(el("div", "au-more", "Only the 60 most recent approvals are checked at a time. Revoke these, then check again for the rest."));
   $("list").replaceChildren(...list);
   // the count is what can act now: an expired key is listed (the chain keeps it until it is revoked) but cannot sign
@@ -361,6 +370,8 @@ async function scan(quiet) {
     if (my !== reads || !wallet || wallet.addr !== me || net !== on) return;  // a newer read, another wallet or network
     if (!d || !Array.isArray(d.sessions) || !Array.isArray(d.approvals)) throw new Error("Could not read this wallet");
     checkedAt = Date.now(); checkedH = Number.isSafeInteger(d.height) && d.height > 0 ? d.height : 0; more = !!d.more;
+    late = d.approvals_late ? (d.approvals_height > 0 ? `Token approvals given after block ${Number(d.approvals_height).toLocaleString("en-US")} are not listed yet, check again later.`
+      : "Token approvals are still being read, check again later.") : "";
     let list = [...d.sessions.map(sessionRow), ...d.approvals.map(approvalRow)];
     // revoked moments ago and still listed: this read may be a block behind the wallet's, so look again shortly
     const now = Date.now();
@@ -397,13 +408,15 @@ function message(r) {
 // One or more transactions of at most PER_TX messages. Session keys go back with one /auth.m_revoke_all_sessions
 // when Revoke all asks (unlike a revoke of one key it cannot fail on a key already gone, which would refuse the
 // whole transaction, approvals and all) or when a key cannot be named alone (r.whole); every session row goes then.
+// The keys go first, in transactions of their own (2026-12-22): a transaction runs whole or not at all and a token's
+// own code may refuse its part, so one frozen token kept every session key alive, on the button for a stolen one.
 function plan(list, all) {
   const ses = list.filter(r => r.kind === "session"), out = [];
   if (ses.length && (all || ses.some(r => r.whole))) out.push({ rows: rows.filter(r => r.kind === "session"), msg: { type: "/auth.m_revoke_all_sessions", value: { creator: wallet.addr } } });
   else ses.forEach(r => out.push({ rows: [r], msg: message(r) }));
-  list.filter(r => r.kind !== "session").forEach(r => out.push({ rows: [r], msg: message(r) }));
-  const txs = [];
-  for (let i = 0; i < out.length; i += PER_TX) txs.push(out.slice(i, i + PER_TX));
+  const txs = [], split = ms => { for (let i = 0; i < ms.length; i += PER_TX) txs.push(ms.slice(i, i + PER_TX)); };
+  split(out);
+  split(list.filter(r => r.kind !== "session").map(r => ({ rows: [r], msg: message(r) })));
   return txs.map(t => ({ rows: t.flatMap(m => m.rows), msgs: t.map(m => m.msg) }));
 }
 function hexOf(h) {  // the wallet's hash, in hex (base64 from older wallet libraries); the search finds it in hex
@@ -416,7 +429,9 @@ function why(r, n, keys) {
   if (!r) return "Adena did not answer";
   // Adena will not let a session account (a key it signs with for the main one, Ledger owners' everyday key) revoke
   // keys, and its window can then only cancel, so a cancelled key revoke says what to do
-  if (/REJECT/.test(r.type || "")) return keys ? "Cancelled in Adena (only the main account can revoke keys, not a session account)" : "Cancelled in Adena";
+  // It tries a transaction before anyone may sign, and when the try fails its window can only cancel as well
+  if (/REJECT/.test(r.type || "")) return keys ? "Cancelled in Adena (only the main account can revoke keys, not a session account)"
+    : n > 1 ? `Cancelled. If Adena would not approve it, revoke these ${n} one at a time` : "Cancelled in Adena";
   const d = r.data || {}, e = [d.error, d.check_tx?.ResponseBase?.Error?.["@type"], d.deliver_tx?.ResponseBase?.Error?.["@type"]]
     .filter(x => typeof x === "string").join(" ");
   if (/out of gas|OutOfGas/i.test(e)) return "It ran out of gas";
@@ -518,7 +533,7 @@ async function account(silent) {
   $("v-gate").hidden = true; $("v-list").hidden = false;
   // another wallet or network: nothing of the last one stays on screen, and no "All clear" before the chain says so
   if (changed) {
-    rows = []; more = false; checkedAt = 0; checkedH = 0; done = null; taken.clear(); clearTimeout(settle); orbit.set([]); $("list").replaceChildren(); $("all").hidden = true;
+    rows = []; more = false; late = ""; checkedAt = 0; checkedH = 0; done = null; taken.clear(); clearTimeout(settle); orbit.set([]); $("list").replaceChildren(); $("all").hidden = true;
     $("count").textContent = "…"; $("count-l").replaceChildren("can act for", el("br"), "this wallet");
   }
   else if (reading || Date.now() - checkedAt < 3000) return;  // the same wallet, read now or just now (a switch also sends changedNetwork)

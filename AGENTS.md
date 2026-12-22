@@ -168,9 +168,12 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
   from the node's list (`crawl.stale`). Deployed paths never leave the chain (2026-11-25). Deploys parked for a
   package approver (`chain.inert_paths`, the node's `vm/qinertpaths`) are not packages yet: full drops them
   without counting them toward that limit, and renders them as new realms once enabled (2026-12-12).
-- Snippets are built only for the results returned (`store._snippets`), after ranking and caps.
-- The search box reaches SQL only through `fts_query`: word characters only, each word quoted,
+- Snippets are built only for the results returned (`store._snippets`), after ranking and caps, in Python
+  (`store.snippet`), never with FTS5's `snippet()` (see Traps, 2026-12-22).
+- The search box reaches SQL only through `fts_query`: word characters only, each word quoted and once,
   at most `WORDS_MAX` words of `WORD_MAX` characters, prefix match only from `PREFIX_MIN` letters.
+- Whatever reads chain text runs in time that grows with its length, not its square: anyone can publish 200,000
+  characters of whatever is slowest. Tests hold it (`test_no_page_makes_it_slow`, twice).
 - Ranking will be gamed, so (2026-11-15):
   - users: a caller counts only if its account is `ESTABLISHED` blocks old and it called realms in
     two or more namespaces; it then weighs `days/ACTIVE_DAYS` (capped at 1) by the days it was
@@ -181,6 +184,9 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
     vote and an owner's own realms none. Links are read from the stored pages of every live realm, so a realm
     no crawl rendered that day still votes (2026-12-08).
   - raw calls count little; one realm shows at most `PER_REALM` results and one namespace `PER_NS`.
+  - what a realm earned is its own page's and its source's (2026-12-22, `store.part_of`): a sub-page, which a stranger
+    may have written, ranks with `PART_USE` of its users' weight and no importers or links, and its card shows neither;
+    a token of a realm that holds several (a factory, a launchpad) gets nothing from its realm.
   - `crawl.jumps` logs `rank jump:` lines in the full crawl's output when a realm's weight grows 5x in a day: read
     them before trusting a sudden climb.
 - A query that is a known package path (with or without `https://`, `gno.land`, a leading or
@@ -191,7 +197,8 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
   realm so it shares the realm's signals and caps. Supply is the sum of balances; holders and top
   holders are shown, never ranked (dust airdrops are cheap). Transfers over the usage window show
   only when `gno_grc20` coverage spans it. A query that is exactly a token's symbol or name puts
-  that token first (`store.find_token`). Amounts are exact (`store.amount`, Decimal) with the
+  that token first (`store.find_token`): the most used one of that name with a realm of its own, holders breaking a
+  tie; names are free, so any other is left to the text results (2026-12-22). Amounts are exact (`store.amount`, Decimal) with the
   token's own decimals: wugnot has 0, so 1 wugnot is 1 ugnot, as the chain defines it.
 - Auth (2026-12-05):
   - A package's approvals are kept only in a shape the search can read and undo (`store.shape_of`, from the
@@ -213,7 +220,8 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
   - Revoking: one session key is `/auth.m_revoke_session` (the key as the chain's Any wants it: the PubKey message,
     `0x0a`, length, key bytes, in base64, byte for byte what the wallet's own revoke builds), Revoke all takes every
     session back with one `/auth.m_revoke_all_sessions` (even when one is listed: unlike a revoke of one key it cannot
-    fail on a key already gone, which would refuse the whole transaction), and so does the Revoke of a key the list
+    fail on a key already gone, which would refuse the whole transaction), in a transaction of its own that goes first
+    (2026-12-22: a token's code may refuse its part, and one frozen token kept every key alive), and so does the Revoke of a key the list
     cannot name: every session the node lists is shown, and one whose key that message cannot name (`auth.ONE_KEY`,
     a multisig key) has `key` null and a button that says "Revoke all keys"; an approval is the token's own call
     with 0 or false. At most `PER_TX` (12) messages a transaction; each is one check in the wallet. The page sends no
@@ -221,6 +229,10 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
   - The count is what can act now: an expired session key is listed (the chain keeps it until it is revoked) but not
     counted. A session's spend limit counts the chain's own coins only, so a key that may call realms or run code says
     "no token limit". A token whose decimals are unknown (`decimals` null) shows its amount in base units.
+  - Which approvals there are comes from the index, so the answer says how far they were read (`approvals_height`) and
+    `approvals_late` when that is more than `auth.LATE_BLOCKS` behind the node's block: the page and `wallet_access`
+    then never say all clear (2026-12-22).
+  - A row's line starts with what must not be cut: a key's end date, then its limit. Its title has all of it.
   - A row is gone only when the wallet says the transaction ran (a height, no error); then the list is read again,
     and a row the chain confirmed gone stays off for `SETTLE_MS` while a read still lists it (the node this site reads
     may be a block behind the wallet's), with another read after `SETTLE_RECHECK_MS`. After a cancel or a failure the
@@ -279,9 +291,10 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
   messages handed to a stand-in wallet for one revoke and for Revoke all (no real wallet or transaction is involved;
   the first real revoke is a person's, with their own wallet), and `node --experimental-websocket dev/authflow.mjs
   --url <base url>`: the revoke flows against a stand-in that answers as Adena does (every message kind exactly,
-  Revoke all in transactions of 12, cancel, a refused or unconfirmed transaction, a wallet that stops answering,
+  Revoke all with the keys first and approvals 12 a transaction, cancel, a refused or unconfirmed transaction, a wallet that stops answering,
   another network or account mid-run, a busy API, a node a block behind, hostile chain text, the keyboard). Give
-  both `--port` when other runs share the machine.
+  both `--port` when other runs share the machine. After changes to the search box or to what opens and closes a page,
+  `node --experimental-websocket dev/boxflow.mjs --url <base url>`: Enter before a slow answer, typing on after a page.
 
 ## Traps
 
@@ -465,3 +478,19 @@ rebuildable from the indexer plus a node (`crawl full`, which renders every real
   policy). Follow indexes a deploy from its transaction, but `vm/qpaths` lists only enabled packages, so a day of
   hackathon deploys to mainnet left 102 of 915 indexed paths missing from the node's list, and full refused to run.
   `vm/qinertpaths` lists the parked ones; `crawl.stale` no longer counts them.
+- 2026-12-22 (an audit of the whole search):
+  - FTS5's `snippet()` weighs every match on a page against every other, so its time grows with their square, times the
+    square of the words asked. "b" typed eight times took 4 s, and at five of those a second everybody else's median went
+    from 25 to 250 ms; three pages of one word repeated took that word to 4 s, eight took it off the search. Words are
+    asked once now and `store.snippet` reads a page once: 30 ms, and 14 ms with twenty such pages.
+  - `\[[^\]]*\]\(` on a page of "[" reads to its end from every one: 200,000 of them held a crawl for minutes, no page of
+    that network was renewed meanwhile, and a restart began with the same realm. `crawl.unlink` and `upto` read marks in
+    one pass; on all 35,617 stored pages and 60,000 random texts they answer what the patterns did.
+  - Every match for a token's exact name went first, in storage order, and a token page rewritten at night moved back:
+    six copies from a public factory hid the token people use.
+  - A search that failed for everyone wrote nothing and alerted nobody. Failures are in the server's log now (`pool.note`,
+    the kind and the place, once a minute, never the search).
+  - Enter opened the first result of the search before when the answer was still on its way, which 150 ms of distance is
+    enough for, and the caret stayed in the box, so what was typed next was searched behind the open page.
+  - The Auth page's tests read `textContent`, which is never cut, so an end date nobody could see passed them. A check of
+    what a person can read measures what is drawn.

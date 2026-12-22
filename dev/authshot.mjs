@@ -151,17 +151,17 @@ for (const scheme of ["dark", "light"]) for (const [name, w, h] of [["1280", 128
     if (await ev(`document.querySelectorAll(".au-row").length`) !== 7) bad(tag, "after recheck", await ev(`document.querySelectorAll(".au-row").length`));
     const count1 = await top(".au-head");
     if (count0 !== count1) bad(tag, "count line moved", count0, count1);
-    // Revoke all: one message for every session key, one per approval
+    // Revoke all: one message for every session key, in a transaction of its own, then one per approval
     await tap("#all");
     for (const s of FIXTURE.sessions) removed.add("s:" + s.addr);
     for (const a of FIXTURE.approvals) removed.add("a:" + a.spender + a.pkg);
     await sleep(1400); await shot(`${tag}-6-all`);
-    const all = (await calls()).filter(x => x[0] === "DoContract")[1]?.[1];
+    const all = (await calls()).filter(x => x[0] === "DoContract").slice(1, 3).map(x => x[1]);
     const call = (pkg, func, args) => ({ type: "/vm.m_call", value: { caller: W, send: "", pkg_path: pkg, func, args } });
-    const wantAll = { messages: [{ type: "/auth.m_revoke_all_sessions", value: { creator: W } },
+    const wantAll = [{ messages: [{ type: "/auth.m_revoke_all_sessions", value: { creator: W } }], memo: "", commit: true }, { messages: [
       call("gno.land/r/gnoland/wugnot", "Approve", [POOL, "0"]), call("gno.land/r/gnoswap/gns", "Approve", [ROUTER, "0"]),
       call("gno.land/r/demo/defi/grc20factory", "Approve", ["PERUN", ROUTER, "0"]),
-      call("gno.land/r/gnoswap/gnft", "SetApprovalForAll", ["g1q6d4ns7zkr492rgl0pcgf5ajaf2dlz0nnptky3", "false"])], memo: "", commit: true };
+      call("gno.land/r/gnoswap/gnft", "SetApprovalForAll", ["g1q6d4ns7zkr492rgl0pcgf5ajaf2dlz0nnptky3", "false"])], memo: "", commit: true }];
     if (JSON.stringify(all) !== JSON.stringify(wantAll)) bad(tag, "revoke all sent", JSON.stringify(all));
     await sleep(1500); await shot(`${tag}-7-empty`);
     if (!(await ev(`document.querySelector(".au-empty")?.textContent || ""`)).includes("All clear")) bad(tag, "empty state");

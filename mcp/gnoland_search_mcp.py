@@ -181,8 +181,13 @@ def access_text(r, net):
                             ("Token approvals that still hold:", toks, _approval), ("NFT operators:", ops, _approval)):
         if rows:
             lines += ["", title] + [fn(x) for x in rows]
+    late = bool(r.get("approvals_late"))  # the index stands behind the chain: its list of approvals is not whole
     if not ses and not apr:
-        lines += ["", "Nothing: no session keys, and no token approval that still holds."]
+        lines += ["", "Nothing found: no session keys, and no token approval in the list so far." if late else
+                  "Nothing: no session keys, and no token approval that still holds."]
+    if late:
+        lines += ["", f"Not complete: approvals given after block {int(r.get('approvals_height') or 0):,} are not in this list yet."
+                      " Check again later."]
     if r.get("more"):
         lines += ["", "Only the 60 most recent approvals were checked: once these are revoked, check again for the rest."]
     where = f"{SITE}/tools/auth" if SITE else "the search site's Tools > Auth page"

@@ -25,7 +25,7 @@ curl -s -D - -o /dev/null "$B/api/stats" | grep -qi "access-control-allow-origin
 curl -s "$B/api/stats" | grep -q '"nets": \["main", "test"\]' && ok "testnet on" || bad "testnet on"
 curl -s "$B/api/search?q=board&net=test" | grep -q '"results"' && ok "testnet search" || bad "testnet search"
 h=$(curl -s "$B/api/search?q=avl" | grep -o '"kind": "pkg"' | head -1); [ -n "$h" ] && ok "packages" || bad "packages"
-curl -s "$B/api/search?q=validator" | grep -q '"kind": "user"' && ok "accounts" || bad "accounts"
+curl -s "$B/api/search?q=validator&kind=user" | grep -q '"kind": "user"' && ok "accounts" || bad "accounts"
 curl -s "$B/api/search?q=gno.land/r/gov/dao/&n=1" | grep -q '"url": "gno.land/r/gov/dao"' && ok "exact path first" || bad "exact path first"
 curl -s "$B/api/search?q=g1qqqqr2u6rfydqjkm56a7s54397vfp4kmvnuwev" | grep -q '"url": "user:g1qqqqr2u6rfydqjkm56a7s54397vfp4kmvnuwev"' && ok "any address" || bad "any address"
 curl -s "$B/api/search?q=GNS&n=1" | grep -q '"kind": "token"' && ok "token by symbol" || bad "token by symbol"

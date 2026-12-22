@@ -186,30 +186,60 @@ ok(!(await calls("DoContract")).some(x => "gasFee" in x[1] || "gasWanted" in x[1
 await until(`document.querySelector(".au-empty")`, 3000);
 ok(/All clear/.test(await text(".au-empty") || ""), "all clear when all went", await text("#list"));
 
-// 2. Revoke all with many rows: every session key with one message, twelve messages a transaction, the run stops at
-// the first cancelled one and says what went through
+// 2. Revoke all with many rows: every session key with one message in a transaction of its own, first, so no token can
+// hold the keys back; then twelve approvals a transaction, and the run stops at the first cancelled one and says what
+// went through
 scene = "revoke all";
 const many = { sessions: [...BASE().sessions, session("g1qy4hwzpfxp6gxxm7rw3xcjqahgrghmrxu32dkc", { type: "/tm.PubKeySecp256k1", value: KEY2 })],
   approvals: Array.from({ length: 30 }, (_, i) => approval(`gno.land/r/t${String(i).padStart(2, "0")}/tok`, "grc20", "", POOL)) };
-fresh(JSON.parse(JSON.stringify(many))); await page({ wallet: { addr: W, plan: ["ok", "reject"] } });
+fresh(JSON.parse(JSON.stringify(many))); await page({ wallet: { addr: W, plan: ["ok", "ok", "reject"] } });
 ok((await ids()).length === 33, "33 rows", (await ids()).length);
 await ev(`document.getElementById("all").click()`);
-await until(`window.__adena.calls.filter(c => c[0] === "DoContract").length >= 2 && !document.querySelector("#all[aria-disabled]")`, 6000); await sleep(400);
+await until(`window.__adena.calls.filter(c => c[0] === "DoContract").length >= 3 && !document.querySelector("#all[aria-disabled]")`, 6000); await sleep(400);
 c = await calls("DoContract");
 const ap = i => call(`gno.land/r/t${String(i).padStart(2, "0")}/tok`, "Approve", [POOL, "0"]), range = (a, b) => Array.from({ length: b - a }, (_, i) => ap(a + i));
-ok(c.length === 2, "stops after the cancelled one", c.length);
-ok(canon(c[0]?.[1]) === canon(tx([ALL, ...range(0, 11)])), "first transaction: all session keys and 11 approvals", JSON.stringify(c[0]?.[1]).slice(0, 300));
-ok(canon(c[1]?.[1]) === canon(tx(range(11, 23))), "second transaction: the next 12");
-ok(/^Revoked 14/.test(await text("#status")) && /The rest stopped: cancelled in Adena/.test(await text("#status")), "says what went and why the rest did not", await text("#status"));
+ok(c.length === 3, "stops after the cancelled one", c.length);
+ok(canon(c[0]?.[1]) === canon(tx([ALL])), "first transaction: all session keys and nothing else", JSON.stringify(c[0]?.[1]).slice(0, 300));
+ok(canon(c[1]?.[1]) === canon(tx(range(0, 12))) && canon(c[2]?.[1]) === canon(tx(range(12, 24))), "then the approvals, 12 at a time");
+ok((await text("#status")) === "Revoked 15, see the transaction. The rest stopped: cancelled. If Adena would not approve it, revoke these 12 one at a time",
+  "says what went, why the rest did not, and what to do", await text("#status"));
 await sleep(1500);
-ok((await ids()).length === 19 && !(await ids()).some(i => i.startsWith("s:")), "19 approvals left after the read", (await ids()).length);
+ok((await ids()).length === 18 && !(await ids()).some(i => i.startsWith("s:")), "18 approvals left after the read", (await ids()).length);
+
+// 2b. a token that refuses (frozen): Adena's window can only cancel, and the session keys are gone all the same
+scene = "frozen token";
+fresh(); await page({ wallet: { addr: W, plan: ["ok", "reject"] } });
+await ev(`document.getElementById("all").click()`);
+await until(`window.__adena.calls.filter(c => c[0] === "DoContract").length >= 2 && !document.querySelector("#all[aria-disabled]")`, 6000); await sleep(1900);
+ok(JSON.stringify(await ids()) === JSON.stringify([RID.tok, RID.fac, RID.op]), "every key gone, the approvals still listed", await ids());
+
+// 2c. a key's end is on screen at every width (a cut line hides what stands last), and the hour is in its title
+scene = "key ends";
+for (const w of [1024, 1280, 1366, 1440, 1920]) {
+  fresh({ sessions: [session("g1plws43vrxxzpaqv6fnqm0jypnm6zytgam6cgzs", { type: "/tm.PubKeySecp256k1", value: KEY },
+    { paths: ["vm/exec:gno.land/r/gnoswap"], expires: 1806180869, limit: "10000000000ugnot", limit_text: "10,000 GNOT", period: 2592000 })], approvals: [] });
+  await page({ w });
+  const seen = await ev(`(() => { const d = document.querySelector(".au-d"), box = d.getBoundingClientRect(), r = document.createRange(), t = d.firstChild;
+    let n = 0; for (; n < t.length; n++) { r.setStart(t, n); r.setEnd(t, n + 1); if (r.getBoundingClientRect().right > box.right + .5) break; } return t.data.slice(0, n); })()`);
+  ok(seen.startsWith("Until 2027-03-27, "), "the end date is visible at " + w, seen);
+}
+ok(/Ends 2027-03-27 \d\d:\d\d UTC/.test(await ev(`document.querySelector(".au-row").title`)), "the hour in the title", await ev(`document.querySelector(".au-row").title`));
+
+// 2d. the search's list of approvals stands behind the chain: never "All clear"
+scene = "old list";
+fresh({ sessions: [], approvals: [], height: 2455026, approvals_height: 1333271, approvals_late: true }); await page();
+ok(/^Nothing found yet/.test(await text(".au-empty")) && /after block 1,333,271 are not listed yet/.test(await text(".au-empty")), "nothing found is not all clear", await text(".au-empty"));
+fresh({ ...BASE(), height: 2455026, approvals_height: 1333271, approvals_late: true }); await page();
+ok(/after block 1,333,271 are not listed yet/.test(await text("#list")), "said under the rows too");
+fresh({ sessions: [], approvals: [], height: 2455026, approvals_height: 2455020, approvals_late: false }); await page();
+ok(/^All clear/.test(await text(".au-empty")), "a list up to date is all clear", await text(".au-empty"));
 
 // 3. Revoke all with one session key still sends revoke all (a key already gone would refuse the whole transaction)
 scene = "all, one key";
 fresh({ sessions: [BASE().sessions[0]], approvals: [BASE().approvals[0]] }); await page();
-await ev(`document.getElementById("all").click()`); await until(`window.__adena.calls.some(c => c[0] === "DoContract")`);
+await ev(`document.getElementById("all").click()`); await until(`window.__adena.calls.filter(c => c[0] === "DoContract").length === 2`);
 c = await calls("DoContract");
-ok(canon(c[0]?.[1]) === canon(tx([ALL, call("gno.land/r/gnoland/wugnot", "Approve", [POOL, "0"])])), "revoke all, then the approval", JSON.stringify(c[0]?.[1]));
+ok(canon(c[0]?.[1]) === canon(tx([ALL])) && canon(c[1]?.[1]) === canon(tx([call("gno.land/r/gnoland/wugnot", "Approve", [POOL, "0"])])), "revoke all, then the approval", JSON.stringify(c.map(x => x[1])));
 
 // 4. a session key a revoke of one cannot name (key null, a multisig key): its button takes every key back
 scene = "key null";
@@ -360,8 +390,8 @@ fresh({ sessions: [session("g1plws43vrxxzpaqv6fnqm0jypnm6zytgam6cgzs", { type: "
 await page();
 const rowText = id => ev(`document.querySelector('.au-row[data-id="${id}"]')?.textContent`);
 ok(await text("#count") === "3" && /1 more has expired/.test(await text("#count-l")), "count leaves the expired key out", await text("#count"), await text("#count-l"));
-ok(/Up to 5 GNOT, no token limit, no end date/.test(await rowText(RID.s1)), "a realm key says its limit is not on tokens", await rowText(RID.s1));
-ok(/Up to 5 GNOT, no end date/.test(await rowText(RID.s2)) && !/token/.test(await rowText(RID.s2)), "a send-only key does not", await rowText(RID.s2));
+ok(/No end date, up to 5 GNOT, no token limit/.test(await rowText(RID.s1)), "a realm key says its limit is not on tokens", await rowText(RID.s1));
+ok(/No end date, up to 5 GNOT/.test(await rowText(RID.s2)) && !/token/.test(await rowText(RID.s2)), "a send-only key does not", await rowText(RID.s2));
 ok(/Runs any code/.test(await rowText("s:g1qy4hwzpfxp6gxxm7rw3xcjqahgrghmrxu32dkc")), "vm/run named for what it allows", await rowText("s:g1qy4hwzpfxp6gxxm7rw3xcjqahgrghmrxu32dkc"));
 ok(/Can spend 1,000,000 base units of BUBBLE/.test(await rowText(`a:gno.land/r/x/bubble|grc20||${POOL}`)), "unknown decimals in base units", await rowText(`a:gno.land/r/x/bubble|grc20||${POOL}`));
 

@@ -51,11 +51,43 @@ def split(link):
     return "gno.land" + path.rstrip("/"), sub
 
 
+def unlink(t, mark, keep):
+    """t with every mark...](...) gone (mark is "![" or "["), its words kept or a space left. One pass: as a pattern,
+    [^\\]]* read to the end of the page from every "[", so one realm of 200,000 "[" held the crawler for minutes, and no
+    page of that network was renewed meanwhile (2026-12-22)."""
+    out, done, close, end, at = [], 0, -1, -1, t.find(mark)
+    while at >= 0:
+        words = at + len(mark)
+        if close < words:
+            close = t.find("]", words)
+        if close < 0:
+            break
+        if t.startswith("(", close + 1):
+            if end < close + 2:
+                end = t.find(")", close + 2)
+            if end < 0:
+                break
+            out += (t[done:at], t[words:close] if keep else " ")
+            done = end + 1
+            at = t.find(mark, done)
+        else:
+            at = t.find(mark, at + 1)
+    return "".join(out) + t[done:]
+
+
+def upto(t, last):
+    """t in two: up to its last `last`, and the rest, where a pattern that ends in it would only search in vain."""
+    head, end, rest = t.rpartition(last)
+    return head + end, rest
+
+
 def text_of(md):
-    t = re.sub(r"```.*?```", " ", md, flags=re.S)                      # code blocks
-    t = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", t)                        # images
-    t = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", t)                     # links keep their words
-    t = re.sub(r"<[^>]+>", " ", t)                                     # html and gno tags
+    t, rest = upto(md, "```")
+    t = re.sub(r"```.*?```", " ", t, flags=re.S) + rest                # code blocks
+    t = unlink(t, "![", False)                                         # images
+    t = unlink(t, "[", True)                                           # links keep their words
+    t, rest = upto(t, ">")
+    t = re.sub(r"<[^>]+>", " ", t) + rest                              # html and gno tags
     t = re.sub(r"data:[^\s)]+", " ", t)                                # inline data blobs
     t = re.sub(r"[#>*_`|~\-]{1,}", " ", t)                             # markdown marks
     return re.sub(r"\s+", " ", t).strip()
@@ -65,7 +97,9 @@ def title_of(md, url):
     m = re.search(r"^\s{0,3}#{1,3}\s+(.+)$", md, flags=re.M)
     if m:
         # strip emphasis and link marks, but keep an underscore inside a name (memba_arcade_leaderboard_v1)
-        return re.sub(r"\*\*?|`|\[|\]|\(.*?\)|(?<!\w)_+|_+(?!\w)", "", m.group(1)).strip()[:160]
+        marks = r"\*\*?|`|\[|\]|(?<!\w)_+|(?<!_)_+(?!\w)"
+        head, rest = upto(m.group(1), ")")
+        return (re.sub(marks + r"|\(.*?\)", "", head) + re.sub(marks, "", rest)).strip()[:160]
     return url.replace("gno.land/r/", "")
 
 

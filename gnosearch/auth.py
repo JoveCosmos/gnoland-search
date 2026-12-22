@@ -26,6 +26,7 @@ ONE_KEY = {"/tm.PubKeySecp256k1": 33, "/tm.PubKeyEd25519": 32}
 # request came, its wait in line included, showing what is left as not checked. With the crawler's defaults (no limit
 # on the wait, 20 s an answer) a slow node held one look for minutes, over a dozen requests (2026-12-05).
 NODE_TIMEOUT, NODE_WAIT, BUDGET = 4, 3, 15
+LATE_BLOCKS = 200  # approvals read this far behind the node's block (about 12 minutes) are said to be incomplete
 ANSWER_SECS = 0.1  # a node request's own time on top of chain.GAP, for the line's estimate of the looks ahead
 # All looks together ask one node at most NODE_PER_SEC times a second, in bursts of NODE_BURST (two whole looks): a
 # visitor's own limit let a few addresses keep both Auth slots asking, a dozen paced requests a look, which also took
@@ -204,7 +205,8 @@ def candidates(addr, net="main"):
     """The index's part (a turn of the server's): what the owner last approved, named, with its token. A token the
     index cannot tell (not in the indexer's token list, or one of several in its realm) has decimals None: its
     amounts are base units, never read as whole tokens (2026-12-07: a 6-decimal token not in that list showed every
-    amount a million times too large)."""
+    amount a million times too large). With them, whether there are more, and the block approvals were read to."""
+    read_to = int(store.meta("approvals_height", net=net) or 0)  # before the rows: it may only say too little
     rows = store.approvals_of(addr, net, ROWS_MAX + 1)
     out = []
     for pkg, shape, ref, spender, amt, height, tx, rtype in rows[:ROWS_MAX]:
@@ -212,7 +214,7 @@ def candidates(addr, net="main"):
         out.append({"pkg": pkg, "shape": shape, "ref": ref, "spender": spender, "who": who(spender, net),
                     "amount": amt, "height": height, "tx": tx, "rtype": rtype,
                     "symbol": tok[0] if tok else (ref or ""), "token": tok[1] if tok else "", "decimals": tok[2] if tok else None})
-    return out, len(rows) > ROWS_MAX
+    return out, len(rows) > ROWS_MAX, read_to
 
 
 def amount_text(raw, decimals):
@@ -317,7 +319,7 @@ def session_rows(raw, now=None):
     return out
 
 
-def answer(addr, net, rows, more, node=None, until=None):
+def answer(addr, net, rows, more, read_to=None, node=None, until=None):
     """The node's part: live sessions and the approvals that hold, ready for the page, ending near `until` (the
     look's budget from its request; BUDGET from now if None). A sessions list that cannot be read fails the whole
     look (chain.QueryError): half of what can act for a wallet must not read as all of it."""
@@ -343,5 +345,8 @@ def answer(addr, net, rows, more, node=None, until=None):
         height = chain.height(node=node, timeout=timeout, wait=wait) if wait else None
     except Exception:
         pass
+    # which approvals there are comes from the index, only what they still allow is asked live: with the index standing
+    # still, a new one was missing under "All clear, checked at" the newest block (2026-12-22)
+    late = height is not None and read_to is not None and height - read_to > LATE_BLOCKS
     return {"addr": addr, "net": net, "sessions": sessions, "approvals": approvals, "more": more,
-            "checked_at": int(time.time()), "height": height}
+            "checked_at": int(time.time()), "height": height, "approvals_height": read_to, "approvals_late": late}

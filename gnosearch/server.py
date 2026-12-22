@@ -238,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:  # the node's budget for every look together, then its line: refused at once when either is full,
                     # and before the index read when not even a one-request look would fit
                     auth.room(node, until)
-                    rows, more = self.index("candidates", addr, net)
+                    rows, more, read_to = self.index("candidates", addr, net)
                     cost = auth.cost(rows)
                     auth.charge(node, cost)
                     try:
@@ -249,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
                 except auth.Busy as e:
                     return self.send(503, {"error": "busy, try again"}, extra=[("Retry-After", str(e.retry))])
                 try:
-                    return self.send(200, auth.answer(addr, net, rows, more, node=node, until=until))
+                    return self.send(200, auth.answer(addr, net, rows, more, read_to, node=node, until=until))
                 except chain.QueryError:  # the sessions query failed (auth.answer): nothing half-known is shown
                     return self.send(503, {"error": "the chain did not answer, try again"}, extra=[("Retry-After", "5")])
                 finally:
@@ -281,6 +281,7 @@ class Handler(BaseHTTPRequestHandler):
         except pool.Failed as e:
             return self.send(500, {"error": str(e)})
         except Exception as e:
+            pool.note(pool.failure(u.path, e))
             return self.send(500, {"error": type(e).__name__})
 
 

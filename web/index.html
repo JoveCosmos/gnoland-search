@@ -111,7 +111,7 @@
     padding: 0 18px; overflow: hidden; overflow-wrap: anywhere; }
 
   /* reader */
-  .rd-wrap { position: fixed; z-index: 1; inset: 0; overflow-y: auto; opacity: 0; pointer-events: none;
+  .rd-wrap { position: fixed; z-index: 1; inset: 0; overflow-y: auto; outline: none; opacity: 0; pointer-events: none;
     padding: 88px 16px 40px; transition: opacity .35s; background: var(--bg); }
   @media (max-width: 700px) { .rd-wrap { padding: 20px 16px 104px; } }
   body.reading .rd-wrap { opacity: 1; pointer-events: auto; }
@@ -201,7 +201,7 @@
   <ul class="rs-list" id="results" role="listbox" aria-label="Results"></ul>
 </div>
 
-<div class="rd-wrap" id="reader">
+<div class="rd-wrap" id="reader" tabindex="-1">
   <article class="rd-doc">
     <div class="rd-meta"><div><a id="src" target="_blank" rel="nofollow noopener noreferrer"></a><span class="rd-state" id="state"></span></div></div>
     <div class="rd-body" id="body"></div>

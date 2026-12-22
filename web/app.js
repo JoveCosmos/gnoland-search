@@ -4,6 +4,7 @@
 const $ = id => document.getElementById(id);
 const body = document.body, q = $("q"), results = $("results"), count = $("count");
 let sel = -1, items = [], ctl = null, current = "", height = 0, more = false, searched = "", took = 0;
+let asked = "", wanted = "", typed = false;  // the search under way, the one Enter waits for, and whether Enter opened the page
 // mainnet or testnet: one index each; the choice is remembered on this device
 const NETS = { main: { name: "Mainnet", web: "https://gno.land" }, test: { name: "Testnet", web: "https://onyx.gno.land" } };
 let net = "main", nets = ["main"];
@@ -73,8 +74,12 @@ function show(st) {
   body.classList.toggle("open", v !== "start");
   body.classList.toggle("reading", v === "page");
   if (v === "start") { q.value = ""; clear(); q.blur(); current = ""; }
-  if (v === "open") { current = ""; }
-  if (v === "page" && st.url !== current) load(st.url);
+  // back from a page that Enter opened: the caret returns to the box, where the arrow keys work (a phone would bring its
+  // keyboard up over the results)
+  if (v === "open") { current = ""; if (typed && !matchMedia("(pointer: coarse)").matches) q.focus(); typed = false; }
+  // the box lets go when a page opens: with the caret still in it, the way back to the results (its focus) was gone,
+  // and what was typed next was searched out of sight behind the page (2026-12-22)
+  if (v === "page") { q.blur(); $("reader").focus({ preventScroll: true }); if (st.url !== current) load(st.url); }
 }
 function go(st) { history.pushState(st, ""); show(st); }
 addEventListener("popstate", e => show(e.state));
@@ -91,7 +96,7 @@ function showNet() {
   b.hidden = !on; b.disabled = nets.length < 2;
 }
 function switchNet() {
-  net = net === "main" ? "test" : "main"; height = 0;
+  net = net === "main" ? "test" : "main"; height = 0; searched = "";  // what is on screen is the other network's
   try { localStorage.setItem("net", net); } catch {}
   showNet(); stats(); if (q.value.trim()) search();
 }
@@ -101,8 +106,9 @@ function home() { if (body.classList.contains("open")) go({ v: "start" }); }
 
 async function search() {
   const term = q.value.trim().slice(0, 200);
-  if (!term) { ctl?.abort(); clear(); return; }
-  ctl?.abort(); ctl = new AbortController();
+  if (!term) { ctl?.abort(); asked = wanted = ""; clear(); return; }
+  ctl?.abort(); ctl = new AbortController(); asked = term;
+  const mine = ctl;
   count.textContent = "Searching";
   const t0 = performance.now();
   try {
@@ -117,7 +123,18 @@ async function search() {
     took = Math.round(performance.now() - t0);
     showCount(term);
     draw();
+    if (wanted === term && sel >= 0) { typed = true; read(items[sel].url); }  // Enter came before this answer
   } catch (e) { if (e.name !== "AbortError") count.textContent = "Search is offline, try again soon"; }
+  finally { if (mine === ctl) asked = wanted = ""; }  // unless a newer search has taken over
+}
+// Enter opens the first result of what the box says. Pressed before that answer is here, it waits for it: it used to
+// open the first result of the search before, or nothing (2026-12-22).
+function enter() {
+  const term = q.value.trim().slice(0, 200);
+  if (!term) return;
+  if (term === searched && !asked) { if (sel >= 0) { typed = true; read(items[sel].url); } return; }
+  wanted = term;
+  if (asked !== term) search();
 }
 
 function snippet(s) {  // the server marks matches with \x02 and \x03; build marks around text nodes
@@ -173,7 +190,7 @@ function draw() {
 }
 async function loadMore() {
   const b = results.querySelector(".rs-more-btn"), term = searched;
-  if (!b || b.disabled) return;
+  if (!b || b.disabled || !term) return;
   b.disabled = true; b.textContent = "Loading";
   try {
     const r = await fetch(`/api/search?q=${encodeURIComponent(term)}&net=${net}&offset=${items.length}`);
@@ -264,11 +281,15 @@ $("home").onclick = home;
 
 // ---------- input ----------
 $("go").onclick = open;
-q.addEventListener("input", search);
+q.addEventListener("input", () => {
+  wanted = "";  // the text Enter was pressed on has changed
+  if (body.classList.contains("reading")) go({ v: "open" });
+  search();
+});
 q.addEventListener("keydown", e => {
   if (e.key === "ArrowDown" && items.length) { sel = Math.min(items.length - 1, sel + 1); mark(); e.preventDefault(); }
   else if (e.key === "ArrowUp" && items.length) { sel = Math.max(0, sel - 1); mark(); e.preventDefault(); }
-  else if (e.key === "Enter" && sel >= 0) read(items[sel].url);
+  else if (e.key === "Enter" && !e.isComposing) enter();
 });
 addEventListener("keydown", e => {
   if (e.key === "/" && document.activeElement !== q) { e.preventDefault(); open(); }

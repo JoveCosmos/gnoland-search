@@ -14,6 +14,7 @@ web/vendor/    marked and DOMPurify, unchanged copies under their own licenses
 tests/         unit tests (python3 -m unittest discover -s tests) and smoke.sh for a running site
 dev/shot.mjs   screenshots and a layout-shift check in headless Chrome
 dev/authshot.mjs  the Auth page in headless Chrome with a stand-in wallet: every state and the messages it signs
+dev/boxflow.mjs   the search box with slow answers: Enter, typing on after a page opened, the way back
 mcp/           gno.land search as tools for AI agents (MCP): see mcp/README.md
 ```
 

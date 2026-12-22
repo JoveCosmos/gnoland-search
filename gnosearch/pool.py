@@ -12,7 +12,10 @@ share one address).
 """
 import itertools
 import multiprocessing
+import os
 import threading
+import time
+import traceback
 
 from . import auth, store
 
@@ -26,6 +29,26 @@ def _search(q, n, net, kind, offset):
 # what a worker may be asked; every argument comes from a request the server has already checked
 CALLS = {"search": _search, "page": store.page, "importers": store.importers, "stats": store.stats,
          "candidates": auth.candidates}
+
+
+NET = {"search": 2, "page": 1, "importers": 1, "stats": 0, "candidates": 1}  # which argument of a call names its network
+
+
+def note(line, told={}):
+    """A line in the server's log, the same one at most once a minute: a failure every visitor meets must be seen, and
+    must not fill the disk. Never the visitor or what they asked for."""
+    now = time.monotonic()
+    if now - told.get(line, -60) >= 60:
+        told[line] = now
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), line, flush=True)
+
+
+def failure(what, e):
+    """An error for note(): its kind and where it was raised, not its message, which can quote the search (2026-12-22:
+    with a damaged text index every search answered 500, the log stayed empty and the health check saw nothing)."""
+    kind = " ".join(x for x in (type(e).__name__, getattr(e, "sqlite_errorname", None)) if x)
+    at = [f"{os.path.basename(f.filename)}:{f.lineno} {f.name}" for f in traceback.extract_tb(e.__traceback__)[-3:]]
+    return f"{what} failed: {kind}, at {' < '.join(reversed(at)) or 'an unknown place'}"
 
 
 class Busy(Exception):
@@ -46,6 +69,7 @@ def _serve(conn):
         try:
             out = (True, CALLS[name](*args))
         except Exception as e:
+            note(failure(f"{name} ({args[NET[name]]})" if name in NET else str(name), e))
             out = (False, type(e).__name__)
         conn.send(out)
 
@@ -143,7 +167,9 @@ class Pool:
             if not w.conn.poll(self.timeout):
                 raise TimeoutError
             ok, out = w.conn.recv()
-        except (OSError, EOFError, TimeoutError):
+        except (OSError, EOFError, TimeoutError) as e:
+            note(f"{name} ({args[NET[name]]}) " + (f"ran past {self.timeout:g} s" if isinstance(e, TimeoutError) else "lost its worker")
+                 + ", a new worker took its place")
             w.stop()
             w = Worker()
             raise Busy from None

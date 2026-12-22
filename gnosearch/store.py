@@ -16,10 +16,13 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 
 HI0, HI1 = "\x02", "\x03"  # highlight markers in snippets; the app turns them into mark elements
 TITLE_MAX, BODY_MAX, MD_MAX = 160, 50_000, 200_000
 WORDS_MAX, WORD_MAX, PREFIX_MIN = 8, 40, 2   # query cost limits; prefix='2 3' below serves PREFIX_MIN
+SNIP_TOKENS, SNIP_SPAN = 14, 160             # the words in a snippet, and the characters looked at either side of its matches
+SNIP_HITS, SNIP_LOOK = 300, 3000             # the matches of a word a snippet weighs, and the places it looks for them
 PER_REALM, PER_NS = 3, 5                     # results one entry, and one namespace, may hold
 MAX_RESULTS = 100                            # how deep "More results" may page (offset + n)
 KIND_WEIGHT = {"realm": 1.0, "pkg": 1.0, "code": 0.6, "user": 0.9, "token": 1.0}
@@ -30,6 +33,11 @@ HASH = re.compile(r"^[0-9A-Fa-f]{8,64}$")    # a transaction hash, or the start 
 # a package path typed as such: with or without https:// and gno.land, a leading or trailing slash,
 # a :sub-page or $source; path segments as the node allows them
 PATH = re.compile(r"^(?:https?://)?(?:gno\.land)?/?([rp](?:/[A-Za-z0-9_\-.]{1,100}){1,12})/?((?::[^\s]{0,300})|\$source)?$")
+HOLDERS = re.compile(r"^- ([\d,]{1,20}) holders$", re.M)  # as token_md writes it
+TOKEN = re.compile(r"[^\W_]+")                # a word of a page's text, as the index splits it
+# letters with accents as the index reads them (remove_diacritics), one for one, so a place in the text stays a place in it
+FOLD = {c: unicodedata.normalize("NFD", chr(c))[0].lower() for c in (*range(0xC0, 0x250), *range(0x1E00, 0x1F00))
+        if len(unicodedata.normalize("NFD", chr(c))) > 1}
 OWN_PAGES, CHILDREN = 3, 5  # an exact path shows itself, a few of its own pages, then its sub-paths
 
 SCHEMA = """
@@ -544,12 +552,18 @@ def meta(k, v=None, net="main"):
         c.execute("insert or replace into meta values(?,?)", (k, str(v)))
 
 
+def query_words(q):
+    """The words of a search box value, each once: a word typed eight times asks for nothing more than once, and
+    cost every other visitor seconds (2026-12-22)."""
+    return list(dict.fromkeys(w[:WORD_MAX] for w in re.findall(r"\w+", q.lower())))[:WORDS_MAX]
+
+
 def fts_query(q):
     """The FTS5 expression for a search box value, or None. Only word characters reach FTS5, each
     word quoted, so operators (NEAR, OR, column filters, quotes) typed in the box are plain text.
     Every word must match; the last is a prefix so results follow each key press, but only from
     PREFIX_MIN characters, because a one-letter prefix matches almost every row."""
-    words = [w[:WORD_MAX] for w in re.findall(r"\w+", q.lower())][:WORDS_MAX]
+    words = query_words(q)
     if not words:
         return None
     last = f'"{words[-1]}"' + ("*" if len(words[-1]) >= PREFIX_MIN else "")
@@ -585,6 +599,9 @@ def entry_result(url, net="main"):
     if not r:
         return None
     url, realm, kind, title, snip, users, inbound, imports, calls, last, ug = r
+    if part_of(url, realm, kind, shared_tokens(net) if kind == "token" else ()):
+        inbound = imports = 0
+        users = 0 if kind == "token" else users
     return {"url": url, "realm": realm, "kind": kind, "title": title, "snippet": snip, "users": users, "links": inbound,
             "imports": imports, "txs": calls if kind == "user" else 0, "last": last,
             "gnot": gnot(ug) if ug and ":" not in url and kind == "realm" else ""}
@@ -618,7 +635,21 @@ def find_path(q, net="main"):
     return out
 
 
+PART_USE = 0.5   # the share of its realm's users' weight a page inside a realm ranks with (part_of)
 PATH_NAME = 1.5  # enough for a path that spells the query to pass a busier realm that only mentions it
+
+
+def shared_tokens(net="main"):
+    """Realms holding several tokens: launchpads and factories, where anyone may add one."""
+    return {r for (r,) in db(net).execute("select realm from pages where kind='token' group by realm having count(*) > 1")}
+
+
+def part_of(url, realm, kind, shared):
+    """Whether a page is one of many in its realm that somebody else may have written: a sub-page, or a token of a realm
+    that holds several. What the realm earned is not theirs (2026-12-22): a registry imported by 38 packages has a page
+    for every token anybody registers, under whatever name they chose, and each came first for that name with "imported
+    by 38" beneath it."""
+    return (kind == "realm" and ":" in url) or (kind == "token" and realm in shared)
 
 
 def squash(s):
@@ -633,17 +664,24 @@ def path_tails(realm):
 
 
 def find_token(q, net="main"):
-    """Tokens whose symbol or name is exactly the query, any case: typing a symbol means that token.
+    """The token whose symbol or name is exactly the query, any case: typing a symbol means that token, the one in real
+    use. Names are free: a public factory gives anyone a token of any name in one call, and with every match put first,
+    in no order, copies pushed the real one down and then out (2026-12-22). So it is the most used one of those with a
+    realm of their own, holders breaking a tie; the others, and a name no used token has, are left to the text results.
     The title is 'Name (SYMBOL)', so both halves are matched without a column of their own."""
     t = q.strip().lower()
     if not t or len(t) > 80:
         return []
     # the box's % and _ are text here, not LIKE wildcards: "%" put five unrelated tokens first (2026-12-05)
     e = t.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    rows = db(net).execute("""select url, title from pages where kind='token' and
-                              (lower(title) = ? or lower(title) like ? escape '\\' or lower(title) like ? escape '\\')""",
+    rows = db(net).execute("""select p.url, p.realm, r.uweight, p.md from pages p join realms r on r.realm = p.realm
+                              where p.kind='token' and r.uweight > 0 and
+                              (lower(p.title) = ? or lower(p.title) like ? escape '\\' or lower(p.title) like ? escape '\\')""",
                            (t, "% (" + e + ")", e + " (%")).fetchall()
-    return [r for r in (entry_result(u, net) for u, _ in rows[:5]) if r]
+    shared = shared_tokens(net) if rows else ()
+    held = lambda md: int((HOLDERS.search(md or "") or ["", "0"])[1].replace(",", ""))
+    rows = sorted((-uw, -held(md), url) for url, realm, uw, md in rows if realm not in shared)
+    return [r for r in (entry_result(u, net) for _, _, u in rows[:1]) if r]
 
 
 def importers(dst, net="main", n=50):
@@ -666,16 +704,86 @@ def search(q, n=20, net="main", kind=None, offset=0):
             "took_ms": round((time.perf_counter() - t0) * 1000, 1)}
 
 
+def markers(q):
+    """What finds a query's words in a page's text as the index matched them (whole words in any case, accents aside, the
+    last one as a prefix): for each, how it starts and the expression that must match there."""
+    words, out, gap = query_words(q), [], r"[\W_]{1,3}"  # the index splits words at _ too
+    for i, w in enumerate(words):
+        parts = [p for p in w.translate(FOLD).lower().split("_") if p]
+        if parts:
+            tail = r"[^\W_]{0,60}" if i == len(words) - 1 and len(w) >= PREFIX_MIN else ""
+            out.append((parts[0], re.compile(gap.join(map(re.escape, parts)) + tail + r"(?![^\W_])")))
+    return out
+
+
+def places(text, words):
+    """Where the words (markers) stand in a lower-case text, in order: [(start, end, which word)], for each word its first
+    SNIP_HITS at most, among the first SNIP_LOOK places that start like it."""
+    hits = []
+    for n, (head, rx) in enumerate(words):
+        at, left, found = text.find(head), SNIP_LOOK, 0
+        while at >= 0 and left and found < SNIP_HITS:
+            m = rx.match(text, at) if not at or not text[at - 1].isalnum() else None
+            if m:
+                hits.append((at, m.end(), n))
+                found += 1
+            left -= 1
+            at = text.find(head, m.end() if m else at + 1)
+    return sorted(hits)
+
+
+def snippet(body, words):
+    """About SNIP_TOKENS words of a page's text round the first place where the most different words of the query (markers)
+    stand together, each match between HI0 and HI1; the start of the text when only the title or path matched. The work
+    is bounded by the page's length: FTS5's own snippet() weighs every match against every other, so a page of one word
+    repeated took seconds, and a few such pages took that word off the search (2026-12-22)."""
+    text = body.lower()
+    hits = places(text, words) if len(text) == len(body) else []
+    if len({n for _, _, n in hits}) < len(words) and not body.isascii():
+        hits = places(body.translate(FOLD).lower(), words)  # "cafe" finds "café"; one for one, so the places still hold
+    best, lo, hi, first, here = 0, 0, 0, 0, collections.Counter()
+    for start, end, word in hits:
+        here[word] += 1
+        while end - hits[first][0] > SNIP_SPAN and hits[first][0] < start:
+            here[hits[first][2]] -= 1
+            first += 1
+        n = sum(c > 0 for c in here.values())
+        if n > best:
+            best, lo, hi = n, hits[first][0], end
+    a, b = max(0, lo - SNIP_SPAN), min(len(body), hi + SNIP_SPAN)
+    toks = [(m.start(), m.end()) for m in TOKEN.finditer(body, a, b)]
+    if toks and a and toks[0][0] == a and TOKEN.match(body, a - 1):
+        toks.pop(0)  # the end of a word that starts before the stretch read
+    if len(toks) > 1 and b < len(body) and toks[-1][1] == b and TOKEN.match(body, b):
+        toks.pop()
+    if not toks:
+        return body[lo:hi][:SNIP_SPAN]
+    before = sum(e <= lo for _, e in toks)
+    inside = sum(s < hi and e > lo for s, e in toks)
+    # it reads best from the start of the text or of a sentence, when the matches still fit after it
+    starts = [k for k in range(max(0, before + inside - SNIP_TOKENS), before + 1)
+              if (k == 0 and a == 0) or (k and re.search(r"[.:!?]\s", body[toks[k - 1][1]:toks[k][0]]))] if before < len(toks) else []
+    i = starts[0] if starts else max(0, min(before - max(0, SNIP_TOKENS - inside) // 2, len(toks) - SNIP_TOKENS))
+    last = min(i + SNIP_TOKENS, len(toks)) - 1
+    start = max(0, toks[i][0] - 20) if i == 0 and a == 0 else toks[i][0]
+    end = min(len(body), toks[last][1] + 20) if last == len(toks) - 1 and b == len(body) else toks[last][1]
+    out, at = "…" if start else "", start
+    for s, e, _ in hits:
+        if s >= start and e <= end:
+            out += body[at:s] + HI0 + body[s:e] + HI1
+            at = e
+    return out + body[at:end] + ("…" if end < len(body) else "")
+
+
 def _snippets(q, results, net):
     """Fill in the snippets of text results, for the rows returned only. A snippet re-reads its page's
     text; building one for every match before the list was cut made a common word like "the" cost half
     a second to a second (2026-11-25)."""
-    want = {r.pop("_row"): r for r in results if "_row" in r}
+    want = {r["url"]: r for r in results if r.pop("_text", None)}
     if want:
-        for row, snip in db(net).execute(f"""select rowid, snippet(fts, 3, '{HI0}', '{HI1}', '…', 14) from fts
-                                             where fts match ? and rowid in ({','.join('?' * len(want))})""",
-                                          (fts_query(q), *want)):
-            want[row]["snippet"] = snip
+        words = markers(q)
+        for url, body in db(net).execute(f"select url, body from pages where url in ({','.join('?' * len(want))})", list(want)):
+            want[url]["snippet"] = snippet(body or "", words)
     return results
 
 
@@ -687,17 +795,20 @@ def _ranked(q, n, net):
     if not fq:
         return out[:n]
     rows = db(net).execute(
-        """select f.rowid, f.url, p.realm, p.kind, p.title, substr(p.body, 1, 20),
+        """select f.url, p.realm, p.kind, p.title, substr(p.body, 1, 20),
                   bm25(fts, 0, 8.0, 4.0, 1.0), coalesce(r.inbound,0), coalesce(r.calls,0), coalesce(r.users,0),
                   coalesce(r.imports,0), coalesce(r.last_height,0), coalesce(r.gnot,0), coalesce(r.uweight,0)
            from fts f join pages p on p.url=f.url left join realms r on r.realm=p.realm
            where fts match ? order by bm25(fts, 0, 8.0, 4.0, 1.0) limit 200""", (fq,)).fetchall()
-    scored = []
-    for row, url, realm, kind, title, head, bm, inbound, calls, users, imports, last, ug, uw in rows:
+    scored, shared = [], shared_tokens(net)
+    for url, realm, kind, title, head, bm, inbound, calls, users, imports, last, ug, uw in rows:
         # Ranking will be gamed, so text match alone decides little. Real use counts most: uw is users
         # weighted by account age, breadth and active days (see indexer.usage). Inbound and imports
         # count distinct other namespaces linking here or importing it. Raw calls count little,
-        # because one bot makes thousands.
+        # because one bot makes thousands. A page others may have written has a part of its realm's use at most.
+        if part_of(url, realm, kind, shared):
+            uw, users = (0, 0) if kind == "token" else (uw * PART_USE, users)  # a factory's users are not one token's
+            calls = inbound = imports = 0
         boost = (1 + 0.45 * math.log1p(uw) + 0.05 * math.log1p(calls) + 0.25 * math.log1p(inbound)
                  + 0.3 * math.log1p(imports) + (0.3 if ":" not in url and "$" not in url else 0))
         if ":" not in url and "$" not in url and squash(q) in path_tails(realm):
@@ -705,12 +816,12 @@ def _ranked(q, n, net):
         if (head or "").startswith("realm without a page"):
             boost *= 0.35  # a realm with something to read beats one that is only a name
         boost *= KIND_WEIGHT.get(kind, 1.0)
-        scored.append((bm * boost, url, row, realm, kind, title, users, inbound, imports, calls, last, ug))  # bm25 < 0: lower is better
+        scored.append((bm * boost, url, realm, kind, title, users, inbound, imports, calls, last, ug))  # bm25 < 0: lower is better
     scored.sort()
     per_realm, per_ns, seen = {}, {}, {r["url"] for r in out}
     for r in out:  # exact-path results count towards the caps too
         per_realm[r["realm"]] = per_realm.get(r["realm"], 0) + 1
-    for _, url, row, realm, kind, title, users, inbound, imports, calls, last, ug in scored:
+    for _, url, realm, kind, title, users, inbound, imports, calls, last, ug in scored:
         ns = namespace(realm)
         if url in seen:
             continue
@@ -718,7 +829,7 @@ def _ranked(q, n, net):
             continue  # one entry, or one namespace full of look-alikes, cannot fill the page
         per_realm[realm] = per_realm.get(realm, 0) + 1
         per_ns[ns] = per_ns.get(ns, 0) + 1
-        out.append({"url": url, "realm": realm, "kind": kind, "title": title, "snippet": "", "_row": row, "users": users,
+        out.append({"url": url, "realm": realm, "kind": kind, "title": title, "snippet": "", "_text": True, "users": users,
                     "links": inbound, "imports": imports, "txs": calls if kind == "user" else 0, "last": last,
                     "gnot": gnot(ug) if ug and ":" not in url and kind == "realm" else ""})
         if len(out) >= n:

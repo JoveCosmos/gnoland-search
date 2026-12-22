@@ -119,6 +119,11 @@ class Tools(unittest.TestCase):
              "amount_text": "1,000", "symbol": "GBLD", "decimals": None}))
         self.assertIn("can spend unlimited GNS", m._approval({"pkg": "p", "shape": "grc20", "spender": "g1s", "amount_text": "unlimited",
                                                               "symbol": "GNS", "decimals": None}))
+        # an index standing behind the chain is said, and nothing found is then not "nothing" (2026-12-22)
+        old_list = m.access_text({"addr": a, "sessions": [], "approvals": [], "approvals_late": True, "approvals_height": 1_333_271}, "main")
+        self.assertIn("Not complete: approvals given after block 1,333,271 are not in this list yet", old_list)
+        self.assertNotIn("Nothing: no session keys", old_list)
+        self.assertIn("Nothing: no session keys", m.access_text({"addr": a, "sessions": [], "approvals": [], "approvals_late": False}, "main"))
         n = len(self.calls)
         for bad in ("g1short", "G1" + "q" * 38, a + " x", ""):  # never asked for: the address is checked first
             self.assertTrue(self.call("wallet_access", address=bad)["isError"], bad)
